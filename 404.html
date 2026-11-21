@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Page not found</title>
+    <script>
+      // Lunar Pal is a single-page app: send reloads of its inner pages
+      // (like /lunar-pal/calendar) back to the app, which opens on Home.
+      if (location.pathname.startsWith('/lunar-pal/')) location.replace('/lunar-pal/');
+    </script>
+    <style>
+      body { font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Page not found</h1>
+      <p><a href="/">Back to the portfolio</a></p>
+    </main>
+  </body>
+</html>
