@@ -12,7 +12,7 @@ body {
 body {
   background: radial-gradient(120% 90% at 50% 40%, #2c2147 0%, #1d1530 60%, #140e22 100%);
   color: #fff3dc;
-  font-family: "Pixelify Sans", ui-monospace, Menlo, monospace;
+  font-family: "Fredoka", ui-rounded, "Arial Rounded MT Bold", system-ui, sans-serif;
   overflow: hidden;
   overscroll-behavior: none;
 }

@@ -1,11 +1,59 @@
-// audio.js — a tiny lofi band made of Web Audio nodes. No samples, no files:
-// dusty keys, a round bass, a swung boom-bap kit, a bell lead and vinyl crackle.
+// audio.js — a small band made of Web Audio nodes. No samples, no files: one
+// generic synth voice driven by a table of patches, a drum machine with a kit
+// per genre, and the game's sound effects.
 
-import { BEAT, mtof, buildSongEvents } from './song.js';
+import { mtof, buildSongEvents } from './song.js';
 
 const LOOKAHEAD = 0.35; // seconds of music scheduled ahead of the clock
 
-export class LofiAudio {
+// wave, n voices spread over ±det cents, lp [from Hz, to Hz, Q], env [attack, decay, sustain, release],
+// gain per voice, vib [Hz, cents], fm [ratio, index, decay] for bells, echo = send into the tape delay,
+// bus: 'duck' dips under the kick, duty: a pulse wave of that duty cycle instead of `wave`
+const PATCH = {
+  rhodes: { wave: 'triangle', lp: [1500, 700, 0.6], env: [0.02, 0.5, 0.45, 0.35], gain: 0.085, bus: 'duck', wob: true },
+  round: { wave: 'triangle', lp: [420, 420, 0.5], env: [0.012, 0.25, 0.6, 0.12], gain: 0.34, bus: 'duck' },
+  bell: { wave: 'sine', fm: [3, 1.2, 0.18], env: [0.008, 0.25, 0.35, 0.5], gain: 0.17, echo: 0.3, wob: true },
+  strings: { wave: 'sawtooth', n: 2, det: 8, lp: [2600, 2600, 0.5], env: [0.22, 0.1, 1, 0.3], gain: 0.016, wob: true },
+  dbass: { wave: 'sawtooth', lp: [1100, 260, 5], env: [0.005, 0.12, 0.5, 0.06], gain: 0.2, bus: 'duck' },
+  clav: { wave: 'square', lp: [2600, 1400, 2], env: [0.003, 0.07, 0.2, 0.04], gain: 0.04 },
+  brass: { wave: 'sawtooth', n: 2, det: 6, lp: [3200, 1700, 1], env: [0.02, 0.15, 0.75, 0.12], gain: 0.085, vib: [5.5, 8], echo: 0.16 },
+  pad: { wave: 'sawtooth', n: 3, det: 12, lp: [900, 1900, 0.7], env: [0.35, 0.2, 1, 0.6], gain: 0.016, bus: 'duck' },
+  wbass: { wave: 'sawtooth', lp: [700, 380, 3], env: [0.005, 0.1, 0.7, 0.05], gain: 0.17, bus: 'duck' },
+  pluck: { wave: 'square', lp: [3000, 900, 2], env: [0.003, 0.09, 0.15, 0.05], gain: 0.05, echo: 0.25 },
+  wlead: { wave: 'sawtooth', n: 2, det: 9, lp: [4200, 2600, 1], env: [0.015, 0.2, 0.7, 0.2], gain: 0.08, vib: [5.2, 10], echo: 0.32 },
+  csq: { wave: 'square', duty: 0.25, env: [0.004, 0.05, 0.6, 0.03], gain: 0.1, vib: [6, 6] },
+  ctri: { wave: 'triangle', env: [0.003, 0.02, 0.9, 0.03], gain: 0.13 },
+  carp: { wave: 'square', env: [0.002, 0.03, 0.3, 0.01], gain: 0.036 },
+};
+
+// kick: [start Hz, end Hz, sweep s, length s, level, wave]
+const KICK = {
+  lofi: [135, 46, 0.11, 0.32, 0.66, 'sine'],
+  disco: [160, 50, 0.07, 0.2, 0.68, 'sine'],
+  wave: [170, 44, 0.09, 0.3, 0.68, 'sine'],
+  chip: [220, 55, 0.05, 0.12, 0.52, 'triangle'],
+};
+// snare: noise [filter type, Hz, Q, level, length, gated] and a body tone [from Hz, to Hz, level]
+const SNARE = {
+  lofi: [['bandpass', 1700, 0.9, 0.62, 0.17, false], [210, 150, 0.34]],
+  disco: [['bandpass', 2600, 0.7, 0.55, 0.14, false], [230, 180, 0.28]],
+  wave: [['bandpass', 1500, 0.5, 0.5, 0.26, true], [200, 120, 0.26]],
+  chip: [['highpass', 1500, 0.5, 0.32, 0.1, false], null],
+};
+// per-kit fader into the master chain, so switching tracks doesn't jump in loudness;
+// fever pushes it up a little on top of its extra layer
+const TRIM = { lofi: 0.84, disco: 1.08, wave: 1.08, chip: 1.18 };
+const FEVER_LIFT = 1.28;
+// hi-hat: [high-pass Hz, level, closed length s, open length s]. Lofi's sits low enough to get
+// through the track's dark master filter; the sound-chip one is a short tick of noise.
+const HAT = {
+  lofi: [3000, 0.3, 0.04, 0.22],
+  disco: [7000, 0.13, 0.045, 0.24],
+  wave: [6000, 0.17, 0.05, 0.2],
+  chip: [6000, 0.18, 0.03, 0.12],
+};
+
+export class Band {
   constructor() {
     this.ctx = null;
     this.offset = 0; // player-set audio offset, seconds
@@ -15,6 +63,7 @@ export class LofiAudio {
     this.events = [];
     this.ei = 0;
     this.bus = null;
+    this.track = null;
   }
 
   init() {
@@ -30,9 +79,9 @@ export class LofiAudio {
 
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -16;
-    comp.knee.value = 14;
+    comp.knee.value = 8;
     comp.ratio.value = 3.5;
-    comp.attack.value = 0.004;
+    comp.attack.value = 0.002; // fast enough to catch the kick + snare peaks
     comp.release.value = 0.22;
     const out = ctx.createGain();
     out.gain.value = 0.9;
@@ -40,7 +89,7 @@ export class LofiAudio {
     out.connect(ctx.destination);
     this.comp = comp;
 
-    // everything musical goes through one warm low-pass: the "lofi" in lofi
+    // everything musical goes through one low-pass; lofi keeps it almost shut
     const tone = ctx.createBiquadFilter();
     tone.type = 'lowpass';
     tone.frequency.value = 4600;
@@ -53,7 +102,7 @@ export class LofiAudio {
     sfx.connect(comp);
     this.sfx = sfx;
 
-    // slow pitch drift shared by every pitched voice, like a tired tape deck
+    // slow pitch drift for the patches that want it, like a tired tape deck
     const wob = ctx.createOscillator();
     wob.frequency.value = 0.42;
     const wobAmt = ctx.createGain();
@@ -105,32 +154,34 @@ export class LofiAudio {
     lp.type = 'lowpass';
     lp.frequency.value = 5200;
     const g = ctx.createGain();
-    g.gain.value = 0.16;
+    g.gain.value = 0.1;
     src.connect(hp);
     hp.connect(lp);
     lp.connect(g);
     g.connect(this.comp);
     src.start();
+    this.crackle = g;
   }
 
   // ---- transport ---------------------------------------------------------
 
-  startSong(from = 0, mode = 'flow', level = 3) {
+  startSong(track, mode = 'flow', level = 3, from = 0) {
     this.stopSong();
     const ctx = this.ctx;
     const bus = ctx.createGain();
+    bus.gain.value = TRIM[track.kit] ?? 1;
     bus.connect(this.tone);
     const duck = ctx.createGain(); // keys + bass dip under every kick
     duck.connect(bus);
-    const disco = ctx.createGain(); // the extra band that only plays during disco fever
-    disco.gain.value = 0;
-    disco.connect(bus);
+    const fever = ctx.createGain(); // the extra layer that only plays during disco fever
+    fever.gain.value = 0;
+    fever.connect(bus);
 
     const delay = ctx.createDelay(1.5);
-    delay.delayTime.value = BEAT * 0.75;
+    delay.delayTime.value = track.beat * 0.75;
     const damp = ctx.createBiquadFilter();
     damp.type = 'lowpass';
-    damp.frequency.value = 1800;
+    damp.frequency.value = 2200;
     const fb = ctx.createGain();
     fb.gain.value = 0.32;
     delay.connect(damp);
@@ -138,26 +189,29 @@ export class LofiAudio {
     fb.connect(delay);
     damp.connect(bus);
 
+    this.track = track;
     this.bus = bus;
     this.duck = duck;
-    this.disco = disco;
+    this.fever = fever;
     this.delayIn = delay;
-    this.events = buildSongEvents(mode, level);
+    this.events = buildSongEvents(track, mode, level);
     this.ei = 0;
     while (this.ei < this.events.length && this.events[this.ei].t < from) this.ei++;
     this.t0 = ctx.currentTime + 0.12 - from;
     this.lat = this.measureLatency();
     this.playing = true;
+    this.crackle.gain.setTargetAtTime(track.crackle, ctx.currentTime, 0.2);
     this.setFever(false);
     this.pump();
   }
 
-  /** Disco fever: the dusty low-pass opens up and the extra band fades in. */
+  /** Disco fever: the master low-pass opens all the way, the band gets a touch louder and the extra layer fades in. */
   setFever(on) {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
-    this.tone.frequency.setTargetAtTime(on ? 12000 : 4600, t, on ? 0.1 : 0.25);
-    if (this.disco) this.disco.gain.setTargetAtTime(on ? 1 : 0, t, 0.06);
+    this.tone.frequency.setTargetAtTime(on ? 16000 : this.track?.tone ?? 4600, t, on ? 0.1 : 0.25);
+    if (this.fever) this.fever.gain.setTargetAtTime(on ? 1 : 0, t, 0.06);
+    if (this.bus) this.bus.gain.setTargetAtTime((TRIM[this.track.kit] ?? 1) * (on ? FEVER_LIFT : 1), t, 0.1);
   }
 
   stopSong() {
@@ -200,351 +254,216 @@ export class LofiAudio {
   }
 
   play(e, t) {
+    const dest = e.fever ? this.fever : null;
+    const kit = this.track.kit;
     switch (e.k) {
-      case 'kick': return this.kick(t, e.vel, e.disco);
-      case 'snare': return this.snare(t, e.vel);
-      case 'hat': return this.hat(t, e.vel);
+      case 'v': {
+        const p = PATCH[e.patch];
+        const notes = e.notes ?? [e.m];
+        notes.forEach((m, i) => this.voice(p, t + (e.strum ? i * 0.011 : 0), m, e.dur, e.vel ?? 1, dest, i));
+        if (e.call) this.mew(t);
+        return;
+      }
+      case 'kick': return this.kick(t, e.v, kit, dest);
+      case 'snare': return this.snare(t, e.v, kit, dest);
+      case 'hat': return this.hat(t, e.v, e.open, kit, dest);
+      case 'clap': return this.clap(t, dest);
+      case 'cow': return this.cow(t, dest);
+      case 'tom': return this.tom(t, e.f, dest);
       case 'tick': return this.tick(t, e.hi);
-      case 'keys': return this.keys(t, e.notes, e.dur, e.vel);
-      case 'bass': return this.bass(t, e.m, e.dur, e.disco);
-      case 'call': return this.call(t, e.m);
-      case 'ohat': return this.ohat(t);
-      case 'strings': return this.strings(t, e.notes, e.dur);
-      case 'lead': return this.bell(t, e.m, e.dur, 0.19, this.bus, true);
     }
   }
 
-  // ---- instruments -------------------------------------------------------
+  // ---- the synth voice -----------------------------------------------------
+
+  voice(p, t, m, dur, vel = 1, dest = null, i = 0) {
+    const c = this.ctx;
+    const f0 = mtof(m);
+    const [a, d, s, r] = p.env;
+    const peak = p.gain * vel;
+    const hold = Math.max(0.0001, peak * s);
+    const end = Math.max(t + a + d, t + dur);
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(peak, t + a);
+    g.gain.exponentialRampToValueAtTime(hold, t + a + d);
+    g.gain.setValueAtTime(hold, end);
+    g.gain.exponentialRampToValueAtTime(0.0001, end + r);
+
+    let into = g;
+    if (p.lp) {
+      const f = c.createBiquadFilter();
+      f.type = 'lowpass';
+      f.Q.value = p.lp[2];
+      f.frequency.setValueAtTime(p.lp[0], t);
+      f.frequency.exponentialRampToValueAtTime(p.lp[1], t + Math.max(0.05, Math.min(dur, 1.2)));
+      f.connect(g);
+      into = f;
+    }
+    const stop = end + r + 0.05;
+    let vib = null;
+    if (p.vib) {
+      const lfo = c.createOscillator();
+      lfo.frequency.value = p.vib[0];
+      vib = c.createGain();
+      vib.gain.setValueAtTime(0, t);
+      vib.gain.linearRampToValueAtTime(p.vib[1], t + 0.25); // vibrato eases in on longer notes
+      lfo.connect(vib);
+      lfo.start(t);
+      lfo.stop(stop);
+    }
+    let fm = null;
+    if (p.fm) {
+      const mod = c.createOscillator();
+      mod.frequency.value = f0 * p.fm[0];
+      fm = c.createGain();
+      fm.gain.setValueAtTime(f0 * p.fm[1], t);
+      fm.gain.exponentialRampToValueAtTime(1, t + p.fm[2]);
+      mod.connect(fm);
+      mod.start(t);
+      mod.stop(stop);
+    }
+    const n = p.n ?? 1;
+    for (let k = 0; k < n; k++) {
+      const o = c.createOscillator();
+      if (p.duty) o.setPeriodicWave(this.pulse(p.duty));
+      else o.type = p.wave;
+      o.frequency.value = f0;
+      o.detune.value = n > 1 ? (k / (n - 1) - 0.5) * 2 * p.det : i % 2 ? 4 : -4;
+      if (p.wob) this.wobAmt.connect(o.detune);
+      if (vib) vib.connect(o.detune);
+      if (fm) fm.connect(o.frequency);
+      o.connect(into);
+      o.start(t);
+      o.stop(stop);
+    }
+    g.connect(dest ?? (p.bus === 'duck' ? this.duck : this.bus) ?? this.sfx);
+    if (p.echo && this.delayIn && this.bus) {
+      const send = c.createGain();
+      send.gain.value = p.echo;
+      g.connect(send);
+      send.connect(this.delayIn);
+    }
+  }
+
+  /** A band-limited pulse wave with the given duty cycle (0.125 / 0.25 are the classic sound-chip leads). */
+  pulse(duty) {
+    this.waves ??= {};
+    if (!this.waves[duty]) {
+      const n = 96;
+      const re = new Float32Array(n);
+      const im = new Float32Array(n);
+      for (let k = 1; k < n; k++) re[k] = (2 / (k * Math.PI)) * Math.sin(k * Math.PI * duty);
+      this.waves[duty] = this.ctx.createPeriodicWave(re, im);
+    }
+    return this.waves[duty];
+  }
+
+  // ---- drums -----------------------------------------------------------------
 
   noise(t, dur) {
     const n = this.ctx.createBufferSource();
     n.buffer = this.noiseBuf;
+    n.loop = true; // a long sweep starting late in the buffer would otherwise run out of noise
     n.start(t, Math.random() * 0.6);
     n.stop(t + dur);
     return n;
   }
 
-  kick(t, vel = 1, disco = false) {
+  /** A burst of filtered noise. `gate` holds it flat and then cuts it dead (the 80s snare). */
+  burst(t, type, freq, q, peak, dur, dest, gate = false) {
+    const c = this.ctx;
+    const f = c.createBiquadFilter();
+    f.type = type;
+    f.frequency.value = freq;
+    f.Q.value = q;
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.003);
+    if (gate) {
+      // the crack, then a dense "room" that holds and is cut off dead
+      g.gain.exponentialRampToValueAtTime(peak * 0.5, t + 0.035);
+      g.gain.linearRampToValueAtTime(peak * 0.38, t + dur * 0.88);
+    }
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    this.noise(t, dur + 0.03).connect(f);
+    f.connect(g);
+    g.connect(dest);
+  }
+
+  /** A pitched thump or blip that slides from f0 to f1. */
+  slide(t, wave, f0, f1, sweep, dur, peak, dest) {
     const c = this.ctx;
     const o = c.createOscillator();
     const g = c.createGain();
-    o.frequency.setValueAtTime(135, t);
-    o.frequency.exponentialRampToValueAtTime(46, t + 0.11);
+    o.type = wave;
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(f1, t + sweep);
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.72 * vel, t + 0.006);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.32);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     o.connect(g);
-    g.connect(disco ? this.disco : this.bus);
+    g.connect(dest);
     o.start(t);
-    o.stop(t + 0.35);
-    if (disco) return;
+    o.stop(t + dur + 0.03);
+  }
+
+  kick(t, v = 1, kit = 'lofi', dest = null) {
+    const [f0, f1, sweep, dur, level, wave] = KICK[kit];
+    this.slide(t, wave, f0, f1, sweep, dur, level * v, dest ?? this.bus);
+    if (dest) return; // fever-layer kicks don't pump the band
     const d = this.duck.gain;
     d.setTargetAtTime(0.55, t, 0.008);
     d.setTargetAtTime(1, t + 0.07, 0.09);
   }
 
-  snare(t, vel = 1) {
-    const c = this.ctx;
-    const f = c.createBiquadFilter();
-    f.type = 'bandpass';
-    f.frequency.value = 1700;
-    f.Q.value = 0.9;
-    const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.38 * vel, t + 0.004);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.17);
-    this.noise(t, 0.2).connect(f);
-    f.connect(g);
-    g.connect(this.bus);
-
-    const o = c.createOscillator();
-    const og = c.createGain();
-    o.type = 'triangle';
-    o.frequency.setValueAtTime(210, t);
-    o.frequency.exponentialRampToValueAtTime(150, t + 0.07);
-    og.gain.setValueAtTime(0.22 * vel, t);
-    og.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
-    o.connect(og);
-    og.connect(this.bus);
-    o.start(t);
-    o.stop(t + 0.1);
+  snare(t, v = 1, kit = 'lofi', dest = null) {
+    const [[type, freq, q, level, dur, gate], tone] = SNARE[kit];
+    this.burst(t, type, freq, q, level * v, dur, dest ?? this.bus, gate);
+    if (tone) this.slide(t, 'triangle', tone[0], tone[1], 0.07, 0.09, tone[2] * v, dest ?? this.bus);
   }
 
-  hat(t, vel = 1) {
-    const c = this.ctx;
-    const f = c.createBiquadFilter();
-    f.type = 'highpass';
-    f.frequency.value = 5200;
-    const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.2 * vel, t + 0.002);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
-    this.noise(t, 0.07).connect(f);
-    f.connect(g);
-    g.connect(this.bus);
+  hat(t, v = 1, open = false, kit = 'lofi', dest = null) {
+    const [freq, level, closed, opened] = HAT[kit];
+    this.burst(t, 'highpass', freq, 0.5, level * v, open ? opened : closed, dest ?? this.bus);
+  }
+
+  clap(t, dest = null) {
+    for (let i = 0; i < 3; i++) this.burst(t + i * 0.011, 'bandpass', 1300, 1, 0.45, i === 2 ? 0.12 : 0.02, dest ?? this.bus);
+  }
+
+  cow(t, dest = null) {
+    this.slide(t, 'square', 800, 790, 0.05, 0.09, 0.055, dest ?? this.bus);
+    this.slide(t, 'square', 540, 535, 0.05, 0.09, 0.055, dest ?? this.bus);
+  }
+
+  tom(t, f, dest = null) {
+    this.slide(t, 'sine', f, f * 0.6, 0.18, 0.26, 0.4, dest ?? this.bus);
   }
 
   tick(t, hi) {
-    const c = this.ctx;
-    const o = c.createOscillator();
-    const g = c.createGain();
-    o.type = 'triangle';
-    o.frequency.value = hi ? 1320 : 880;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.22, t + 0.003);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.08);
-    o.connect(g);
-    g.connect(this.sfx);
-    o.start(t);
-    o.stop(t + 0.1);
+    this.slide(t, 'triangle', hi ? 1320 : 880, hi ? 1300 : 870, 0.05, 0.08, 0.22, this.sfx);
   }
 
-  keys(t, notes, dur, vel = 1) {
-    const c = this.ctx;
-    const f = c.createBiquadFilter();
-    f.type = 'lowpass';
-    f.Q.value = 0.6;
-    f.frequency.setValueAtTime(1500, t);
-    f.frequency.exponentialRampToValueAtTime(700, t + dur);
-    const g = c.createGain();
-    const peak = 0.085 * vel;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(peak, t + 0.02);
-    g.gain.exponentialRampToValueAtTime(peak * 0.45, t + Math.min(0.5, dur * 0.6));
-    g.gain.setValueAtTime(peak * 0.45, t + dur);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.35);
-    notes.forEach((m, i) => {
-      const o = c.createOscillator();
-      o.type = 'triangle';
-      o.frequency.value = mtof(m);
-      o.detune.value = i % 2 ? 4 : -4;
-      this.wobAmt.connect(o.detune);
-      o.connect(f);
-      o.start(t + i * 0.011); // a lazy little strum
-      o.stop(t + dur + 0.4);
-    });
-    f.connect(g);
-    g.connect(this.duck);
-  }
-
-  bass(t, m, dur, disco = false) {
-    const c = this.ctx;
-    const f = c.createBiquadFilter();
-    f.type = 'lowpass';
-    f.frequency.value = 420;
-    const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.3, t + 0.012);
-    g.gain.exponentialRampToValueAtTime(0.18, t + Math.min(0.25, dur * 0.5));
-    g.gain.setValueAtTime(0.18, t + dur);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.12);
-    for (const [type, level] of [['sine', 1], ['triangle', 0.55]]) {
-      const o = c.createOscillator();
-      const og = c.createGain();
-      o.type = type;
-      o.frequency.value = mtof(m);
-      og.gain.value = level;
-      o.connect(og);
-      og.connect(f);
-      o.start(t);
-      o.stop(t + dur + 0.15);
-    }
-    f.connect(g);
-    g.connect(disco ? this.disco : this.duck);
-  }
-
-  /** Open hi-hat, the off-beat "tsss" of the disco layer. */
-  ohat(t) {
-    const c = this.ctx;
-    const f = c.createBiquadFilter();
-    f.type = 'highpass';
-    f.frequency.value = 6500;
-    const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.14, t + 0.004);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
-    this.noise(t, 0.22).connect(f);
-    f.connect(g);
-    g.connect(this.disco);
-  }
-
-  /** A bar of soft saw strings for the disco layer. */
-  strings(t, notes, dur) {
-    const c = this.ctx;
-    const f = c.createBiquadFilter();
-    f.type = 'lowpass';
-    f.frequency.value = 2600;
-    const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.03, t + 0.22);
-    g.gain.setValueAtTime(0.03, t + dur - 0.1);
-    g.gain.linearRampToValueAtTime(0.0001, t + dur + 0.25);
-    notes.forEach((m, i) => {
-      const o = c.createOscillator();
-      o.type = 'sawtooth';
-      o.frequency.value = mtof(m);
-      o.detune.value = i % 2 ? 7 : -7;
-      this.wobAmt.connect(o.detune);
-      o.connect(f);
-      o.start(t);
-      o.stop(t + dur + 0.3);
-    });
-    f.connect(g);
-    g.connect(this.disco);
-  }
-
-  /** One note of the cat's call in echo mode: a bell with a little "mew" on top. */
-  call(t, m) {
-    this.bell(t, m, 0.3, 0.2, this.bus, true);
-    const c = this.ctx;
-    const o = c.createOscillator();
-    const g = c.createGain();
-    o.frequency.setValueAtTime(640, t);
-    o.frequency.exponentialRampToValueAtTime(1080, t + 0.06);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.07, t + 0.008);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.11);
-    o.connect(g);
-    g.connect(this.sfx);
-    o.start(t);
-    o.stop(t + 0.13);
-  }
-
-  /** FM bell / kalimba. `echo` sends it into the tape delay. */
-  bell(t, m, dur, peak, dest, echo = false) {
-    const c = this.ctx;
-    const f0 = mtof(m);
-    const car = c.createOscillator();
-    const mod = c.createOscillator();
-    const mg = c.createGain();
-    car.frequency.value = f0;
-    mod.frequency.value = f0 * 3;
-    mg.gain.setValueAtTime(f0 * 1.2, t);
-    mg.gain.exponentialRampToValueAtTime(1, t + 0.18);
-    mod.connect(mg);
-    mg.connect(car.frequency);
-    this.wobAmt.connect(car.detune);
-
-    const tail = Math.max(dur, 0.35) + 0.5;
-    const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(peak, t + 0.008);
-    g.gain.exponentialRampToValueAtTime(peak * 0.35, t + 0.25);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + tail);
-    car.connect(g);
-    g.connect(dest);
-    if (echo && this.delayIn) {
-      const send = c.createGain();
-      send.gain.value = 0.3;
-      g.connect(send);
-      send.connect(this.delayIn);
-    }
-    car.start(t);
-    mod.start(t);
-    car.stop(t + tail + 0.05);
-    mod.stop(t + tail + 0.05);
+  /** The cat's little "mew" on top of each note it calls in echo mode. */
+  mew(t) {
+    this.slide(t, 'sine', 640, 1080, 0.06, 0.11, 0.07, this.sfx);
   }
 
   // ---- game sounds -------------------------------------------------------
 
-  blip(type, f0, f1, dur, peak) {
+  blip(wave, f0, f1, dur, peak) {
+    if (this.running) this.slide(this.ctx.currentTime, wave, f0, f1, dur, dur + 0.02, peak, this.sfx);
+  }
+
+  chime(notes, gap, peak, delay = 0) {
     if (!this.running) return;
-    const c = this.ctx;
-    const t = c.currentTime;
-    const o = c.createOscillator();
-    const g = c.createGain();
-    o.type = type;
-    o.frequency.setValueAtTime(f0, t);
-    o.frequency.exponentialRampToValueAtTime(f1, t + dur);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(peak, t + 0.004);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.02);
-    o.connect(g);
-    g.connect(this.sfx);
-    o.start(t);
-    o.stop(t + dur + 0.05);
-  }
-
-  /** q: 'perfect' | 'great' | 'ok' | 'empty' */
-  sfxTap(q) {
-    if (!this.running) return;
-    const t = this.ctx.currentTime;
-    this.blip('sine', 190, 78, 0.07, q === 'empty' ? 0.1 : 0.26); // the bounce
-    if (q === 'perfect') {
-      this.bell(t, 91, 0.1, 0.05, this.sfx);
-      this.bell(t + 0.045, 96, 0.1, 0.04, this.sfx);
-    } else if (q === 'great') {
-      this.bell(t, 88, 0.1, 0.04, this.sfx);
-    }
-  }
-
-  sfxMiss() {
-    this.blip('triangle', 196, 139, 0.16, 0.1);
-  }
-
-  sfxSwish() {
-    if (!this.running) return;
-    const c = this.ctx;
-    const t = c.currentTime;
-    const f = c.createBiquadFilter();
-    f.type = 'bandpass';
-    f.Q.value = 1.2;
-    f.frequency.setValueAtTime(3200, t);
-    f.frequency.exponentialRampToValueAtTime(900, t + 0.2);
-    const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.11, t + 0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.24);
-    this.noise(t, 0.26).connect(f);
-    f.connect(g);
-    g.connect(this.sfx);
-  }
-
-  sfxClank() {
-    this.blip('square', 640, 600, 0.06, 0.035);
-    this.blip('square', 951, 930, 0.05, 0.025);
-  }
-
-  sfxCombo() {
-    if (!this.running) return;
-    const t = this.ctx.currentTime;
-    [84, 88, 91, 96].forEach((m, i) => this.bell(t + i * 0.06, m, 0.2, 0.06, this.sfx));
-  }
-
-  sfxResult(letter) {
-    if (!this.running) return;
-    const t = this.ctx.currentTime + 0.15;
-    const up = letter === 'S' || letter === 'A' || letter === 'B';
-    const line = up ? [72, 76, 79, 84, 88] : [76, 72, 69, 67];
-    line.forEach((m, i) => this.bell(t + i * 0.13, m, 0.5, 0.09, this.sfx));
-  }
-
-  /** A dribble: the ball slapping the court. */
-  sfxDribble() {
-    if (!this.running) return;
-    this.blip('sine', 170, 58, 0.09, 0.3);
-    const c = this.ctx;
-    const t = c.currentTime;
-    const f = c.createBiquadFilter();
-    f.type = 'bandpass';
-    f.frequency.value = 900;
-    f.Q.value = 0.8;
-    const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.09, t + 0.002);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
-    this.noise(t, 0.06).connect(f);
-    f.connect(g);
-    g.connect(this.sfx);
-  }
-
-  /** The melody note you just dribbled in echo mode. */
-  sfxNote(m) {
-    if (!this.running) return;
-    this.bell(this.ctx.currentTime, m, 0.3, 0.17, this.bus ?? this.sfx, Boolean(this.bus));
+    const t = this.ctx.currentTime + delay;
+    notes.forEach((m, i) => this.voice(PATCH.bell, t + i * gap, m, 0.2, peak / PATCH.bell.gain, this.sfx));
   }
 
   sweep(f0, f1, dur, peak) {
+    if (!this.running) return;
     const c = this.ctx;
     const t = c.currentTime;
     const f = c.createBiquadFilter();
@@ -561,24 +480,74 @@ export class LofiAudio {
     g.connect(this.sfx);
   }
 
-  sfxFeverOn() {
+  /** q: 'perfect' | 'great' | 'ok' | 'empty' */
+  sfxTap(q) {
+    this.blip('sine', 190, 78, 0.07, q === 'empty' ? 0.1 : 0.26); // the bounce
+    if (q === 'perfect') this.chime([91, 96], 0.045, 0.05);
+    else if (q === 'great') this.chime([88], 0, 0.04);
+  }
+
+  /** A hit landing in brawl mode. */
+  sfxPunch(q) {
     if (!this.running) return;
+    const t = this.ctx.currentTime;
+    this.slide(t, 'sine', 230, 60, 0.08, 0.14, 0.42, this.sfx);
+    this.burst(t, 'lowpass', 2400, 0.7, 0.3, 0.07, this.sfx);
+    if (q === 'perfect') this.chime([91, 98], 0.04, 0.045);
+  }
+
+  sfxWhoosh() {
+    this.sweep(600, 2600, 0.12, 0.08);
+  }
+
+  sfxMiss() {
+    this.blip('triangle', 196, 139, 0.16, 0.1);
+  }
+
+  sfxSwish() {
+    this.sweep(3200, 900, 0.2, 0.11);
+  }
+
+  sfxClank() {
+    this.blip('square', 640, 600, 0.06, 0.035);
+    this.blip('square', 951, 930, 0.05, 0.025);
+  }
+
+  sfxCombo() {
+    this.chime([84, 88, 91, 96], 0.06, 0.06);
+  }
+
+  /** A dribble: the ball slapping the court. */
+  sfxDribble() {
+    if (!this.running) return;
+    this.blip('sine', 170, 58, 0.09, 0.3);
+    this.burst(this.ctx.currentTime, 'bandpass', 900, 0.8, 0.09, 0.045, this.sfx);
+  }
+
+  /** The melody note you just played back in echo mode, in the track's own lead sound. */
+  sfxNote(m) {
+    if (!this.running) return;
+    this.voice(PATCH[this.track?.lead ?? 'bell'], this.ctx.currentTime, m, 0.25, 1, this.bus ?? this.sfx);
+  }
+
+  sfxFeverOn() {
     this.sweep(400, 7000, 0.38, 0.16);
-    const t = this.ctx.currentTime + 0.12;
-    [84, 88, 91, 96, 100].forEach((m, i) => this.bell(t + i * 0.05, m, 0.25, 0.07, this.sfx));
+    this.chime([84, 88, 91, 96, 100], 0.05, 0.07, 0.12);
   }
 
   sfxFeverOff() {
-    if (!this.running) return;
     this.blip('sawtooth', 320, 52, 0.34, 0.09); // the record winding down
     this.sweep(2400, 300, 0.22, 0.07);
   }
 
   sfxSlam() {
-    if (!this.running) return;
     this.blip('sine', 130, 36, 0.4, 0.5);
     this.sweep(1800, 240, 0.16, 0.2);
-    const t = this.ctx.currentTime;
-    [72, 79, 84].forEach((m) => this.bell(t, m, 0.5, 0.07, this.sfx));
+    this.chime([72, 79, 84], 0, 0.07);
+  }
+
+  sfxResult(letter) {
+    const up = letter === 'S' || letter === 'A' || letter === 'B';
+    this.chime(up ? [72, 76, 79, 84, 88] : [76, 72, 69, 67], 0.13, 0.09, 0.15);
   }
 }
