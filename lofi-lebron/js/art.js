@@ -286,29 +286,34 @@ export function panel(c, x, y, w, h, fill, edge = INK) {
 
 const THEMES = {
   dusk: { // lofi: a rooftop at sundown
+    id: 'dusk', name: 'sunset rooftop',
     sky: ['#272048', '#4b3a7c', '#9d5d9b', '#ea9288', '#ffd9a6'], sun: '#fff1cf', glow: '#ffe2b4', stripes: false,
     far: '#8a5f9a', farWin: '#c9a3b6', near: '#54396f', nearWin: '#ffde96', rail: '#3a2957',
     court: ['#d98d87', '#b6718d', '#7c5088'], line: '#f0c3b6', floor: 'court', cloud: '#ffd6e0',
   },
   neon: { // disco fever, on every track
+    id: 'neon', name: 'disco night',
     sky: ['#0d0828', '#22104f', '#5a1a86', '#c2248f', '#ff6fae'], sun: '#ffd3ec', glow: '#ff8fc8', stripes: true,
     far: '#3b1d6e', farWin: '#78ebe1', near: '#1c0f3f', nearWin: '#ff78c8', rail: '#120a2c',
     court: ['#5a2a86', '#3a1c66', '#22123f'], line: '#8cf0e6', floor: 'court', cloud: '#c878ff',
   },
   gold: { // disco funk: a warm gym-floor evening
+    id: 'gold', name: 'golden hour gym',
     sky: ['#2b1638', '#6b2a52', '#c4533f', '#f09a3e', '#ffd98a'], sun: '#fff3c4', glow: '#ffe09a', stripes: false,
     far: '#9a5560', farWin: '#ffd08a', near: '#532a44', nearWin: '#ffe9a8', rail: '#2e1630',
     court: ['#d08a4a', '#b0633c', '#7a3c40'], line: '#ffe9c0', floor: 'wood', cloud: '#ffc9a0',
   },
   wave: { // synthwave: magenta sunset over a grid
+    id: 'wave', name: 'neon grid',
     sky: ['#120b33', '#3b1466', '#8f1f7e', '#ff4f8b', '#ffb35c'], sun: '#ffd35c', glow: '#ff8f7a', stripes: true,
     far: '#2a1458', farWin: '#ff5fa8', near: '#160b36', nearWin: '#5ce1ff', rail: '#0c0622',
     court: ['#2a1050', '#1c0a3a', '#10062a'], line: '#ff5fd2', floor: 'grid', cloud: '#ff7ab0',
   },
   arcade: { // chiptune: a cold clear night
+    id: 'arcade', name: 'moonlit night',
     sky: ['#060a1e', '#0c1838', '#16305c', '#1f4a78', '#2c6a8c'], sun: '#e8f4ff', glow: '#9fd0ff', stripes: false,
     far: '#16224a', farWin: '#7cf0a0', near: '#0c1430', nearWin: '#ffe066', rail: '#060a1c',
-    court: ['#1c3a5c', '#152c4a', '#0e1e36'], line: '#7cf0a0', floor: 'court', cloud: '#7fb0e0',
+    court: ['#1c3a5c', '#152c4a', '#0e1e36'], line: '#7cf0a0', floor: 'court', cloud: '#7fb0e0', craters: true, stars: 0.5,
   },
 };
 
@@ -351,21 +356,94 @@ function skyline(x, r, color, win, minH, maxH) {
 
 const backdrops = new Map();
 
-/** One backdrop per theme: dithered sky and court, then hard-edged detail on top. */
+/**
+ * Add a map (a place to play). A map is a plain object:
+ *   id, name            — id is what a track puts in `theme`
+ *   sky: [5 colours]    — top of the screen down to the horizon; drawn as dithered bands
+ *   sun, glow, stripes  — sun/moon colour (null for none), the colour of its halo, synthwave stripes
+ *   sunAt: [x, y], sunR — where it is and how big (default [300, 158] and 35)
+ *   skyline: false      — leave out the two rows of buildings (far/farWin/near/nearWin are their colours)
+ *   rail: colour | null — the rooftop railing along the horizon
+ *   court: [3 colours]  — the floor, horizon to bottom of screen; line = colour of the painted lines
+ *   floor: 'court' | 'wood' | 'grid' | 'plain' (plain = no painted lines)
+ *   cloud: colour | null, stars: 0..1 extra star brightness, lights: false to drop the string lights
+ *   drift: { kind: 'petal' | 'snow' | 'rain' | 'none', colors: [a, b] } — what blows across the screen
+ *   back(x, tools)  — optional: paint your own scenery after the sky and sun, behind the skyline
+ *   front(x, tools) — optional: paint over the finished floor, before the hoop's stand goes on top
+ * `x` is the 480x270 canvas context. `tools` has W, H, HORIZON (187: where sky meets floor), FLOOR (246),
+ * rng(seed) and the whole-pixel helpers rect, ell, line and dither. Keep everything on whole pixels.
+ */
+export function registerMap(def) {
+  THEMES[def.id] = def;
+  backdrops.delete(def.id);
+}
+
+export const themeOf = (name) => THEMES[name] ?? THEMES.dusk;
+
+function mapTools(x) {
+  return {
+    W, H, HORIZON, FLOOR, rng,
+    rect(px, py, w, h, color) {
+      x.fillStyle = color;
+      x.fillRect(Math.round(px), Math.round(py), Math.round(w), Math.round(h));
+    },
+    /** Filled ellipse, exact to the pixel. */
+    ell(cx, cy, rx, ry, color) {
+      x.fillStyle = color;
+      for (let py = Math.floor(cy - ry); py <= Math.ceil(cy + ry); py++) {
+        const dy = (py + 0.5 - cy) / ry;
+        if (dy * dy > 1) continue;
+        const half = rx * Math.sqrt(1 - dy * dy);
+        const a = Math.round(cx - half);
+        const b = Math.round(cx + half);
+        if (b > a) x.fillRect(a, py, b - a, 1);
+      }
+    },
+    /** A one-pixel line. */
+    line(x0, y0, x1, y1, color) {
+      x.fillStyle = color;
+      x0 = Math.round(x0);
+      y0 = Math.round(y0);
+      x1 = Math.round(x1);
+      y1 = Math.round(y1);
+      const dx = Math.abs(x1 - x0);
+      const dy = -Math.abs(y1 - y0);
+      const sx = x0 < x1 ? 1 : -1;
+      const sy = y0 < y1 ? 1 : -1;
+      for (let err = dx + dy; ; ) {
+        x.fillRect(x0, y0, 1, 1);
+        if (x0 === x1 && y0 === y1) break;
+        const e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+      }
+    },
+    /** `color` dithered over a rectangle with an ordered pattern; density 0..1. */
+    dither(px, py, w, h, color, density = 0.5) {
+      x.fillStyle = color;
+      for (let j = 0; j < h; j++) {
+        for (let i = 0; i < w; i++) if ((BAYER[((py + j) & 3) * 4 + ((px + i) & 3)] + 0.5) / 16 < density) x.fillRect(px + i, py + j, 1, 1);
+      }
+    },
+  };
+}
+
+/** One backdrop per map: dithered sky and floor, then hard-edged detail on top. */
 export function backdrop(name) {
   if (backdrops.has(name)) return backdrops.get(name);
-  const th = THEMES[name];
+  const th = { sunAt: [300, 158], sunR: 35, ...themeOf(name) };
   const cv = document.createElement('canvas');
   cv.width = W;
   cv.height = H;
   const x = cv.getContext('2d');
+  const tools = mapTools(x);
   const img = x.createImageData(W, H);
   const d = new Uint32Array(img.data.buffer);
   const sky = ramp(th.sky, 11);
   const court = ramp(th.court, 6);
-  const glow = K(th.glow);
-  const SX = 300;
-  const SY = 158;
+  const glow = th.sun && th.glow ? K(th.glow) : 0;
+  const [SX, SY] = th.sunAt;
+  const SR = th.sunR;
   for (let y = 0; y < H; y++) {
     for (let px = 0; px < W; px++) {
       const b = (BAYER[(y & 3) * 4 + (px & 3)] + 0.5) / 16;
@@ -373,7 +451,7 @@ export function backdrop(name) {
         // pick one of the ramp's flat colours, dithering between neighbours
         d[y * W + px] = sky[clamp(Math.floor((y / HORIZON) * (sky.length - 1) + b), 0, sky.length - 1)];
         const dist = Math.hypot(px - SX, y - SY);
-        if (dist < 70 && b < (1 - (dist - 35) / 35) * 0.75) d[y * W + px] = glow; // dithered halo round the sun
+        if (glow && dist < SR * 2 && b < (1 - (dist - SR) / SR) * 0.75) d[y * W + px] = glow; // dithered halo round the sun
       } else {
         d[y * W + px] = court[clamp(Math.floor(((y - HORIZON) / (H - HORIZON)) * (court.length - 1) + b), 0, court.length - 1)];
       }
@@ -382,26 +460,32 @@ export function backdrop(name) {
   x.putImageData(img, 0, 0);
 
   const r = rng(23);
-  // the sun (a moon on cold nights), row by row; some themes give it stripes
-  x.fillStyle = th.sun;
-  for (let yy = -35; yy < 35 && SY + yy < HORIZON - 1; yy++) { // it sets behind the railing, never on the court
-    if (th.stripes && yy > -3 && (yy + 3) % 8 >= 5) continue;
-    const half = Math.round(Math.sqrt(35 * 35 - (yy + 0.5) * (yy + 0.5)));
-    x.fillRect(SX - half, SY + yy, half * 2, 1);
+  if (th.sun) {
+    // the sun (a moon on cold nights), row by row; some maps give it stripes
+    x.fillStyle = th.sun;
+    for (let yy = -SR; yy < SR && SY + yy < HORIZON - 1; yy++) { // it sets behind the railing, never on the court
+      if (th.stripes && yy > -3 && (yy + 3) % 8 >= 5) continue;
+      const half = Math.round(Math.sqrt(SR * SR - (yy + 0.5) * (yy + 0.5)));
+      x.fillRect(SX - half, SY + yy, half * 2, 1);
+    }
+    if (th.craters) {
+      x.fillStyle = '#b9d2ea';
+      for (const [cx, cy, s] of [[-15, -24, 5], [4, -30, 4], [10, -19, 6], [-4, -15, 3], [-24, -12, 3]]) x.fillRect(SX + cx, SY + cy, s, s - 1);
+    }
   }
-  if (name === 'arcade') { // craters
-    x.fillStyle = '#b9d2ea';
-    for (const [cx, cy, s] of [[-15, -24, 5], [4, -30, 4], [10, -19, 6], [-4, -15, 3], [-24, -12, 3]]) x.fillRect(SX + cx, SY + cy, s, s - 1);
+  th.back?.(x, tools);
+  if (th.skyline !== false) {
+    skyline(x, r, th.far, th.farWin, 23, 60);
+    skyline(x, r, th.near, th.nearWin, 12, 40);
   }
-  skyline(x, r, th.far, th.farWin, 23, 60);
-  skyline(x, r, th.near, th.nearWin, 12, 40);
 
-  // rooftop railing
-  x.fillStyle = th.rail;
-  x.fillRect(0, 172, W, 2);
-  x.fillRect(0, 179, W, 1);
-  for (let px = 15; px < W; px += 42) x.fillRect(px, 173, 2, HORIZON - 173);
-  x.fillRect(0, HORIZON - 1, W, 1);
+  if (th.rail) { // rooftop railing
+    x.fillStyle = th.rail;
+    x.fillRect(0, 172, W, 2);
+    x.fillRect(0, 179, W, 1);
+    for (let px = 15; px < W; px += 42) x.fillRect(px, 173, 2, HORIZON - 173);
+    x.fillRect(0, HORIZON - 1, W, 1);
+  }
 
   // the floor
   x.fillStyle = th.line;
@@ -415,7 +499,7 @@ export function backdrop(name) {
         x.fillRect(Math.min(a, b), y, Math.max(1, Math.abs(b - a)), 1);
       }
     }
-  } else {
+  } else if (th.floor !== 'plain') {
     if (th.floor === 'wood') { // planks
       x.fillStyle = 'rgba(60,24,30,.28)';
       for (let y = HORIZON + 6, i = 0; y < H; y += 7 + i, i++) {
@@ -438,10 +522,13 @@ export function backdrop(name) {
     x.fillRect(305, 232, W - 305, 2);
     x.fillRect(305, 252, W - 305, 2);
   }
-  for (let i = 0; i < 260; i++) { // grit
-    x.fillStyle = r() < 0.5 ? 'rgba(255,240,220,.08)' : 'rgba(30,14,48,.1)';
-    x.fillRect(Math.floor(r() * W), HORIZON + 1 + Math.floor(r() * (H - HORIZON - 1)), 1, 1);
+  if (th.grit !== false) {
+    for (let i = 0; i < 260; i++) {
+      x.fillStyle = r() < 0.5 ? 'rgba(255,240,220,.08)' : 'rgba(30,14,48,.1)';
+      x.fillRect(Math.floor(r() * W), HORIZON + 1 + Math.floor(r() * (H - HORIZON - 1)), 1, 1);
+    }
   }
+  th.front?.(x, tools);
 
   // the hoop's stand: base, pole, arm and the backboard seen side-on (the rim is drawn live)
   const box = (bx, by, w, h, fill) => {
@@ -495,7 +582,7 @@ export function drawSky(c, t, theme, fever = 0) {
   c.fillStyle = C.cream;
   for (const s of STARS) {
     const tw = 0.5 + 0.5 * Math.sin(t * s.v + s.p);
-    const a = (0.25 + 0.75 * tw) * (1 - s.y / 130) + fever * 0.5 + (theme === 'arcade' ? 0.5 : 0);
+    const a = (0.25 + 0.75 * tw) * (1 - s.y / 130) + fever * 0.5 + (themeOf(theme).stars ?? 0);
     if (a < 0.45) continue; // stars are on or off, never faint
     c.fillRect(s.x, s.y, 1, 1);
     if (s.big && tw > 0.5) {
@@ -503,9 +590,11 @@ export function drawSky(c, t, theme, fever = 0) {
       c.fillRect(s.x, s.y - 1, 1, 3);
     }
   }
+  const cloud = themeOf(fever > 0.5 ? 'neon' : theme).cloud;
+  if (!cloud) return;
   const a0 = c.globalAlpha;
   c.globalAlpha = a0 * 0.5;
-  for (const cl of CLOUDS) blit(c, cloudSprite(cl.kind, THEMES[fever > 0.5 ? 'neon' : theme].cloud), ((cl.x + t * cl.v) % (W + 100)) - 50, cl.y);
+  for (const cl of CLOUDS) blit(c, cloudSprite(cl.kind, cloud), ((cl.x + t * cl.v) % (W + 100)) - 50, cl.y);
   c.globalAlpha = a0;
 }
 
@@ -893,14 +982,29 @@ const PETALS = (() => {
   return Array.from({ length: 22 }, () => ({ x: r() * W, y: r() * H, v: 7 + r() * 10, drift: 5 + r() * 9, p: r() * 6.28, w: 0.8 + r() * 1.4, big: r() < 0.4 }));
 })();
 
-export function drawPetals(c, t) {
+/** Whatever the map has blowing across it: petals by default, or snow, rain, or nothing. */
+export function drawPetals(c, t, theme = 'dusk') {
+  const dr = themeOf(theme).drift ?? { kind: 'petal', colors: [C.pink, C.rose] };
+  if (dr.kind === 'none') return;
   const span = W + 20;
+  const [ca, cb] = dr.colors ?? [C.white, '#cfe6ff'];
   for (const p of PETALS) {
+    if (dr.kind === 'rain') { // fast slanted streaks, three of them per petal
+      c.fillStyle = p.big ? ca : cb;
+      for (let k = 0; k < 3; k++) {
+        const y = Math.round(((p.y + k * 97 + t * p.v * 22) % (H + 20)) - 10);
+        const x = Math.round(((((p.x + k * 163 - t * p.v * 7) % span) + span) % span) - 10);
+        c.fillRect(x, y, 1, 3);
+        c.fillRect(x - 1, y + 3, 1, 2);
+      }
+      continue;
+    }
     const y = Math.round(((p.y + t * p.v) % (H + 20)) - 10);
     const x = Math.round(((((p.x - t * p.drift + Math.sin(t * p.w + p.p) * 9) % span) + span) % span) - 10);
     const flip = Math.sin(t * p.w * 2 + p.p) > 0; // flutter between two tiny frames
-    c.fillStyle = flip ? C.pink : C.rose;
-    if (flip) c.fillRect(x, y, p.big ? 3 : 2, 1);
+    c.fillStyle = flip ? ca : cb;
+    if (dr.kind === 'snow') c.fillRect(x, y, p.big ? 2 : 1, p.big ? 2 : 1);
+    else if (flip) c.fillRect(x, y, p.big ? 3 : 2, 1);
     else c.fillRect(x, y, 1, p.big ? 3 : 2);
   }
 }
@@ -988,95 +1092,168 @@ export function drawMirrorBall(c, x, y, t, a) {
 
 // ---- enemies (brawl) ---------------------------------------------------------------------------------
 
-function enemySprite(kind, frame, ko) {
-  return cached(`enemy${kind}${frame}${+ko}`, () => {
-    // body and feet are separate layers so an ink line always parts them
-    const p = new Pix(44, 48, 22, 42);
-    const feet = new Pix(44, 48, 22, 42);
-    const foot = '#5a2d3a';
-    const footHi = '#7a4552';
-    for (const [fx, up] of [[-8, frame], [3, 1 - frame]]) { // a two-frame waddle
-      feet.rect(fx, -5 - up, 5, 4, foot);
-      feet.rect(fx, -5 - up, 4, 1, footHi);
-    }
-    // the face: eyes w wide, looking left at LeBron, with a cross brow and a scowl
-    const face = (lx, rx, ey, w, my) => {
-      if (ko) { // knocked out: X eyes and a little "o"
-        for (const ex of [lx, rx]) {
-          for (let i = 0; i < 4; i++) {
-            p.set(ex + i, ey + i, INK);
-            p.set(ex + 3 - i, ey + i, INK);
-          }
-        }
-        p.rect(-2, my - 1, 4, 3, INK);
-        p.rect(-1, my, 2, 1, C.rose);
-        return;
-      }
+/** How tall each enemy stands, feet to the top of its head (the dribbling hand meets it there). */
+export const ENEMY_TOP = { brick: 27, cone: 37, king: 36 };
+
+const BRICK_PAL = { base: '#c8553d', dark: '#9c3a2e', top: '#e88466', hole: '#7a2c26' };
+const KING_PAL = { base: C.gold, dark: C.goldDeep, top: C.goldLight, hole: '#b07a26' };
+// little boxing gloves, [x, y below the top of the head]: walking, fists up to pounce, flung up when hit
+const GLOVES = { walk: [[-17, 14], [16, 12]], ready: [[-19, 8], [17, 4]], hurt: [[-17, 1], [18, -1]] };
+const CONE_HANDS = { walk: [[-13, -15], [12, -17]], ready: [[-14, -23], [13, -25]], hurt: [[-13, -27], [13, -28]], ko: [[-13, -9], [12, -9]] };
+
+/** pose: 'walk' (frame 0/1 waddles) | 'ready' (about to pounce) | 'hurt' (the instant it is hit) | 'ko'. */
+function enemyArt(kind, frame, pose) {
+  // feet, cape, body and gloves are separate layers so an ink line always parts them
+  const mk = () => new Pix(48, 54, 24, 48);
+  const back = mk();
+  const feet = mk();
+  const p = mk();
+  const hands = mk();
+  const ko = pose === 'ko';
+  const hurt = pose === 'hurt';
+  const ready = pose === 'ready';
+  const foot = '#5a2d3a';
+  const footHi = '#7a4552';
+  for (const [fx, up] of [[-9, frame], [3, 1 - frame]]) { // a two-frame waddle
+    const u = pose === 'walk' ? up : 0;
+    feet.rect(fx, -5 - u, 6, 4, foot);
+    feet.rect(fx, -5 - u, 5, 1, footHi);
+  }
+  // the face: eyes w wide, looking left at LeBron, with a cross brow and a scowl
+  const face = (lx, rx, ey, w, my) => {
+    if (ko) { // knocked out: X eyes and a little "o"
       for (const ex of [lx, rx]) {
-        p.rect(ex, ey, w, 5, C.white);
-        p.rect(ex, ey + 1, 2, 4, INK); // pupils to the left
-        p.set(ex + 1, ey + 1, C.white); // and a catch light
+        for (let i = 0; i < 4; i++) {
+          p.set(ex + i, ey + i, INK);
+          p.set(ex + 3 - i, ey + i, INK);
+        }
       }
-      p.rect(lx - 1, ey - 2, 2, 1, INK); // brows slant down toward the nose
-      p.rect(lx + 1, ey - 1, w - 1, 1, INK);
-      p.rect(rx + w - 1, ey - 2, 2, 1, INK);
-      p.rect(rx, ey - 1, w - 1, 1, INK);
+      p.rect(-2, my - 1, 4, 3, INK);
+      p.rect(-1, my, 2, 1, C.rose);
+      return;
+    }
+    if (hurt) { // squeezed shut, > <, and a wobbly mouth
+      for (let i = 0; i < 3; i++) {
+        for (const yy of [ey + i, ey + 4 - i]) {
+          p.set(lx + i, yy, INK);
+          p.set(rx + w - 1 - i, yy, INK);
+        }
+      }
+      p.rect(-4, my, 2, 1, INK);
+      p.rect(-2, my - 1, 2, 1, INK);
+      p.rect(0, my, 2, 1, INK);
+      p.rect(2, my - 1, 2, 1, INK);
+      return;
+    }
+    for (const ex of [lx, rx]) {
+      p.rect(ex, ey, w, 5, C.white);
+      p.rect(ex, ey + 1, 2, 4, INK); // pupils to the left
+      p.set(ex + 1, ey + 1, C.white); // and a catch light
+    }
+    p.rect(lx - 1, ey - 2, 2, 1, INK); // brows slant down toward the nose
+    p.rect(lx + 1, ey - 1, w - 1, 1, INK);
+    p.rect(rx + w - 1, ey - 2, 2, 1, INK);
+    p.rect(rx, ey - 1, w - 1, 1, INK);
+    if (ready) { // angrier still, and shouting
+      p.set(lx - 2, ey - 3, INK);
+      p.set(rx + w + 1, ey - 3, INK);
+      p.rect(-3, my - 1, 6, 3, INK);
+      p.rect(-2, my, 4, 1, C.rose);
+    } else {
       p.rect(-3, my, 6, 1, INK); // a scowl
       p.set(-4, my + 1, INK);
       p.set(3, my + 1, INK);
-    };
-
-    if (kind === 'cone') { // a practice cone: has to be grabbed and held
-      const O = C.ball;
-      const OD = C.ballShade;
-      p.rect(-12, -9, 24, 3, OD); // the square foot of the cone
-      p.rect(-12, -9, 24, 1, '#e0744a');
-      for (let i = 0; i < 24; i++) {
-        const hw = Math.max(2, Math.round(10 - i * 0.36));
-        const stripe = i >= 15 && i < 19;
-        p.rect(-hw, -10 - i, hw * 2, 1, stripe ? C.cream : O);
-      }
-      p.rim(O, OD, 1, 0, 2);
-      p.rim(C.cream, C.creamShade, 1, 0, 2);
-      for (let i = 1; i < 23; i += 1) { // a lit left edge
-        const hw = Math.max(2, Math.round(10 - i * 0.36));
-        if (p.is(-hw, -10 - i, O)) p.set(-hw, -10 - i, '#ffa66e');
-      }
-      face(-5, 1, -19, 4, -13);
-    } else {
-      // a "brick" (a bad shot, in basketball slang): red, or the golden king brick
-      const king = kind === 'king';
-      const base = king ? C.gold : '#c8553d';
-      const dark = king ? C.goldDeep : '#9c3a2e';
-      const top = king ? C.goldLight : '#e88466';
-      const hole = king ? '#b07a26' : '#7a2c26';
-      p.rect(-12, -22, 24, 17, base);
-      p.rect(-12, -22, 24, 3, top); // the top face of the brick, catching the light
-      for (const hx of [-7, -1, 5]) p.rect(hx, -21, 3, 1, hole); // its three holes
-      p.rim(base, dark, 1, 0, 2);
-      p.rim(base, dark, 0, 1, 1);
-      for (const [cx, cy] of [[-12, -22], [11, -22], [-12, -6], [11, -6]]) p.put(cx + p.ox, cy + p.oy, 0); // round the corners
-      for (const [sx, sy] of [[-9, -9], [7, -16], [-10, -15], [4, -8]]) p.set(sx, sy, dark); // fired-clay speckles
-      p.rect(-17, -14, 4, 4, base); // little fists, held up for a fight
-      p.rect(13, -14, 4, 4, base);
-      p.set(-14, -14, top);
-      p.set(16, -14, dark);
-      face(-8, 3, -17, 5, -10);
-      if (king) p.art(-4, -29, CROWN_S, { y: C.gold, o: C.cream, r: C.rose, d: C.goldDeep });
     }
-    p.outline(INK);
-    feet.outline(INK);
-    p.onto(feet);
-    return { cv: feet.canvas(), ox: 22, oy: 42 };
+  };
+
+  if (kind === 'cone') { // a practice cone: has to be caught and held
+    const O = C.ball;
+    const OD = C.ballShade;
+    const n = hurt ? 22 : 27; // squashed flat for a moment when it is hit
+    p.rect(-12, -9, 24, 3, OD); // the square foot of the cone
+    p.rect(-12, -9, 24, 1, '#e0744a');
+    for (let i = 0; i < n; i++) {
+      const v = i / n;
+      const hw = Math.max(2, Math.round(10.5 - v * 9));
+      const stripe = v >= 0.6 && v < 0.76;
+      p.rect(-hw, -10 - i, hw * 2, 1, stripe ? C.cream : O);
+    }
+    p.rim(O, OD, 1, 0, 2);
+    p.rim(C.cream, C.creamShade, 1, 0, 2);
+    for (let i = 1; i < n - 1; i++) { // a lit left edge
+      const hw = Math.max(2, Math.round(10.5 - (i / n) * 9));
+      if (p.is(-hw, -10 - i, O)) p.set(-hw, -10 - i, '#ffa66e');
+    }
+    face(-5, 1, -10 - Math.round(n * 0.37), 4, -10 - Math.round(n * 0.13));
+    for (const [hx, hy] of CONE_HANDS[pose]) hands.ell(hx, hy + (hurt ? 5 : 0), 2.4, 2.4, C.cream);
+  } else {
+    // a "brick" (a bad shot, in basketball slang): red, or the golden king brick in a little cape
+    const king = kind === 'king';
+    const pal = king ? KING_PAL : BRICK_PAL;
+    const top = (king ? -28 : -26) + (hurt ? 3 : 0); // squashed for a moment when it is hit
+    const hw = hurt ? 14 : 13;
+    if (king) {
+      for (let y = top + 3; y <= -7; y++) back.rect(hw - 3, y, 3 + Math.floor((y - top - 3) * 0.3), 1, C.rose);
+      back.rim(C.rose, '#b8507a', 1, 0, 1);
+    }
+    p.rect(-hw, top, hw * 2, -5 - top, pal.base);
+    p.rect(-hw, top, hw * 2, 3, pal.top); // the top face of the brick, catching the light
+    for (const hx of [-7, -1, 5]) p.rect(hx, top + 1, 3, 1, pal.hole); // its three holes
+    p.rim(pal.base, pal.dark, 1, 0, 2);
+    p.rim(pal.base, pal.dark, 0, 1, 1);
+    for (const [cx, cy] of [[-hw, top], [hw - 1, top], [-hw, -6], [hw - 1, -6]]) p.put(cx + p.ox, cy + p.oy, 0); // round the corners
+    for (const [sx, sy] of [[-9, 14], [7, 7], [-10, 8], [4, 15]]) if (top + sy < -7) p.set(sx, top + sy, pal.dark); // fired-clay speckles
+    face(-8, 3, top + 5, 5, top + 12);
+    if (king) p.art(-4, top - 7, CROWN_S, { y: C.gold, o: C.cream, r: C.rose, d: C.goldDeep });
+    const gl = ko ? [[-16, -9 - top], [16, -9 - top]] : GLOVES[pose];
+    for (const [gx, gy] of gl) {
+      hands.ell(gx, top + gy, 3, 2.8, C.cream);
+      hands.set(gx - 1, top + gy - 1, C.white);
+    }
+  }
+  hands.rim(C.cream, C.creamShade, 0, 1, 1);
+  for (const L of [back, feet, p, hands]) L.outline(INK);
+  const out = mk();
+  for (const L of [back, feet, p, hands]) L.onto(out);
+  return out;
+}
+
+/** rot turns it by quarter turns about its middle (16 px above its feet); flash paints it white for a hit. */
+function enemySprite(kind, frame, pose, flash, rot) {
+  if (pose !== 'walk') frame = 0;
+  return cached(`enemy${kind}${frame}${pose}${+flash}${rot}`, () => {
+    if (rot) { // quarter turns of pixel art are exact: every pixel lands on a pixel
+      const base = enemySprite(kind, frame, pose, flash, 0);
+      const cv = document.createElement('canvas');
+      cv.width = 70;
+      cv.height = 70;
+      const x = cv.getContext('2d');
+      x.imageSmoothingEnabled = false;
+      x.translate(35, 35);
+      x.rotate((rot * Math.PI) / 2);
+      x.drawImage(base.cv, -24, -32);
+      return { cv, ox: 35, oy: 35 + 16 };
+    }
+    const out = enemyArt(kind, frame, pose);
+    if (flash) {
+      const ink = K(INK);
+      const wh = K(C.white);
+      for (let i = 0; i < out.d.length; i++) if (out.d[i] && out.d[i] !== ink) out.d[i] = wh;
+    }
+    return { cv: out.canvas(), ox: 24, oy: 48 };
   });
 }
 
-/** kind: 'brick' | 'cone' | 'king'. Sprites face left; `flip` turns them to face right. */
+/**
+ * kind: 'brick' | 'cone' | 'king'. Sprites face left; `flip` turns them to face right.
+ * o.pose: 'walk' | 'ready' | 'hurt' | 'ko' (o.ko is the same as pose 'ko'); o.rot: quarter turns; o.flash: white.
+ */
 export function drawEnemy(c, x, y, kind, o = {}) {
-  const { frame = 0, ko = false, flip = false, alpha = 1 } = o;
+  const { frame = 0, ko = false, flip = false, alpha = 1, pose = ko ? 'ko' : 'walk', rot = 0, flash = false } = o;
+  if (alpha <= 0) return;
   const a0 = c.globalAlpha;
   c.globalAlpha = a0 * alpha;
-  blit(c, enemySprite(kind, frame ? 1 : 0, !!ko), x, y, flip);
+  blit(c, enemySprite(kind, frame ? 1 : 0, pose, !!flash, ((Math.round(rot) % 4) + 4) % 4), x, y, flip);
   c.globalAlpha = a0;
 }
 
@@ -1094,6 +1271,172 @@ export function drawPow(c, x, y, big) {
   })), x, y);
 }
 
+// ---- brawl: strike zones, smears, impacts --------------------------------------------------------------
+
+const TAU = Math.PI * 2;
+const rad = (deg) => (deg * Math.PI) / 180;
+
+/** A flat ring painted on the floor, rx wide and th pixels thick, with an ink rim either side. */
+function floorEllipse(rx, color, th) {
+  const ry = Math.max(3, Math.round(rx * 0.31));
+  return cached(`fe${rx}${color}${th}`, () => sprite(2 * rx + 6, 2 * ry + 6, rx + 3, ry + 3, (p) => {
+    for (let y = -ry - 1; y <= ry; y++) {
+      for (let x = -rx - 1; x <= rx; x++) {
+        const out = ((x + 0.5) / rx) ** 2 + ((y + 0.5) / ry) ** 2 <= 1;
+        const inn = ((x + 0.5) / (rx - th - 0.5)) ** 2 + ((y + 0.5) / (ry - th * 0.6 - 0.4)) ** 2 < 1;
+        if (out && !inn) p.set(x, y, color);
+      }
+    }
+  }));
+}
+
+function floorDisc(rx, color) {
+  const ry = Math.max(2, Math.round(rx * 0.31) - 1);
+  return cached(`fd${rx}${color}`, () => sprite(2 * rx + 4, 2 * ry + 4, rx + 2, ry + 2, (p) => p.ell(0, 0, rx - 1.5, ry, color), null));
+}
+
+/**
+ * Brawl's target: a ring on the floor where enemies get hit. o.glow (0..1) lights it as the next one
+ * closes in; o.approach (1..0) is a second ring that shrinks onto it, touching it on the beat;
+ * o.color tints both for the kind of enemy coming; o.flash whites it out the instant one lands.
+ */
+export function drawStrikeZone(c, x, y, o = {}) {
+  const { glow = 0, approach = -1, color = C.cream, flash = false } = o;
+  const a0 = c.globalAlpha;
+  const g = flash ? 1 : clamp(glow);
+  if (g > 0.05) { // the pane inside it brightens in steps
+    c.globalAlpha = a0 * (flash ? 0.65 : g > 0.66 ? 0.32 : g > 0.33 ? 0.2 : 0.1);
+    blit(c, floorDisc(19, flash ? C.white : color), x, y);
+  }
+  c.globalAlpha = a0 * (g > 0.05 ? 1 : 0.6);
+  blit(c, floorEllipse(19, flash ? C.white : color, 2), x, y);
+  if (approach >= 0 && approach < 1) {
+    c.globalAlpha = a0 * (approach > 0.6 ? 0.55 : 1);
+    blit(c, floorEllipse(19 + Math.round(approach * 24), color, 1), x, y);
+  }
+  c.globalAlpha = a0;
+}
+
+/** A capsule that swells from r0 at a to r1 at b; the stretch nearest b is in `hi`. */
+function taper(p, ax, ay, bx, by, r0, r1, col, hi) {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const len2 = vx * vx + vy * vy || 1;
+  const R = Math.max(r0, r1);
+  for (let y = Math.floor(Math.min(ay, by) - R); y <= Math.ceil(Math.max(ay, by) + R); y++) {
+    for (let x = Math.floor(Math.min(ax, bx) - R); x <= Math.ceil(Math.max(ax, bx) + R); x++) {
+      const px = x + 0.5 - ax;
+      const py = y + 0.5 - ay;
+      const u = clamp((px * vx + py * vy) / len2);
+      const dx = px - vx * u;
+      const dy = py - vy * u;
+      const r = lerp(r0, r1, u);
+      if (dx * dx + dy * dy <= r * r) p.set(x, y, u > 0.72 ? hi : col);
+    }
+  }
+}
+
+/** An arc swept round (cx, cy) from angle a0 to a1: hairline where it starts, w pixels thick where it ends. */
+function swoosh(p, cx, cy, rx, ry, a0, a1, w, col, hi, from = 0) {
+  const span = a1 - a0;
+  const R = (rx + ry) / 2;
+  for (let y = Math.floor(cy - ry - 1); y <= Math.ceil(cy + ry + 1); y++) {
+    for (let x = Math.floor(cx - rx - 1); x <= Math.ceil(cx + rx + 1); x++) {
+      const dx = (x + 0.5 - cx) / rx;
+      const dy = (y + 0.5 - cy) / ry;
+      const rho = Math.hypot(dx, dy);
+      if (rho > 1) continue;
+      let d = (Math.atan2(dy, dx) - a0) * Math.sign(span);
+      d = ((d % TAU) + TAU) % TAU;
+      const u = d / Math.abs(span);
+      if (u < from || u > 1) continue;
+      if (rho >= 1 - (w * (0.12 + 0.88 * u)) / R) p.set(x, y, u > 0.8 ? hi : col);
+    }
+  }
+}
+
+/** The ring of air a chest pass blasts out, seen edge-on, in basketball orange. */
+function blastRing(p, cx, cy, rx, ry) {
+  for (let y = -ry - 1; y <= ry; y++) {
+    for (let x = -rx - 1; x <= rx; x++) {
+      const out = ((x + 0.5) / rx) ** 2 + ((y + 0.5) / ry) ** 2 <= 1;
+      const inn = ((x + 0.5) / (rx - 1.8)) ** 2 + ((y + 0.5) / (ry - 2)) ** 2 < 1;
+      if (out && !inn) p.set(cx + x, cy + y, x > 0 ? C.ball : '#ffb27a');
+    }
+  }
+}
+
+function smearSprite(move, frame, col, hi) {
+  return cached(`smear${move}${frame}${col}${hi}`, () => sprite(140, 126, 64, 112, (p) => {
+    const f = frame ? 0.5 : 1; // the second frame is a thinner, fading trail
+    const from = frame ? 0.45 : 0;
+    if (move === 'punch' || move === 'cross') {
+      const ax = move === 'cross' ? 0 : 12;
+      taper(p, ax + frame * 10, -37 + frame * 3, 31, -27, 0.3, 3.6 * f + 0.4, col, hi);
+      p.rect(4 + frame * 9, -45, 15, 1, col); // speed lines alongside
+      p.rect(9 + frame * 9, -19, 13, 1, col);
+    } else if (move === 'kick') {
+      swoosh(p, 10, -22, 26, 22, rad(100), rad(6), 8 * f, col, hi, from);
+    } else if (move === 'upper') {
+      swoosh(p, 21, -49, 12, 27, rad(62), rad(-74), 7 * f, col, hi, from);
+    } else if (move === 'rise') {
+      swoosh(p, 18, -56, 14, 34, rad(62), rad(-84), 9 * f, col, hi, from);
+    } else if (move === 'spin') { // the front half of a spin, ending at the fist
+      swoosh(p, 0, -30, 39, 10, Math.PI, 0, 7 * f, col, hi);
+    } else if (move === 'spinB') { // and the half that passes behind him
+      swoosh(p, 0, -30, 39, 10, 0, -Math.PI, 2.6 * f, col, col);
+    } else if (move === 'pass') {
+      blastRing(p, 44 + frame * 9, -32, 4 + frame * 2, 11 + frame * 4);
+      for (const [ly, lx, lw] of [[-44, 12, 22], [-21, 16, 18], [-33, 4, 10]]) p.rect(lx + frame * 10, ly, lw, 1, col);
+    }
+  }));
+}
+
+/**
+ * The swoosh a move leaves, in LeBron's own coordinates: (x, y) is where his feet are stamped.
+ * move: 'punch' | 'cross' | 'kick' | 'upper' | 'rise' | 'spin' | 'spinB' (its far half) | 'pass';
+ * frame 0 is the full smear, 1 the trail it leaves; flip mirrors it for when he faces left.
+ */
+export function drawSmear(c, x, y, move, frame, flip, color = C.cream, hi = C.white) {
+  blit(c, smearSprite(move, frame ? 1 : 0, color, hi), x, y, flip);
+}
+
+function impactSprite(frame, big, col) {
+  const r = big ? 15 : 11;
+  return cached(`impact${frame}${+big}${col}`, () => sprite(56, 56, 28, 28, (p) => {
+    if (frame >= 2) { // shards flying off, then sparks
+      const rr = r + (frame - 2) * 6 + 2;
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * TAU + 0.2;
+        const x = Math.round(Math.cos(a) * rr);
+        const y = Math.round(Math.sin(a) * rr * 0.8);
+        if (frame === 2) {
+          p.rect(x - 1, y, 3, 1, col);
+          p.rect(x, y - 1, 1, 3, col);
+        } else {
+          p.set(x, y, col);
+        }
+      }
+      return;
+    }
+    for (let y = -r; y <= r; y++) {
+      for (let x = -r; x <= r; x++) {
+        const d = Math.hypot(x, y);
+        const spike = r * (0.42 + 0.58 * Math.abs(Math.cos(Math.atan2(y, x) * 4)) ** 2);
+        if (d > spike) continue;
+        if (frame === 1 && d < spike * 0.55) continue; // it bursts open
+        p.set(x, y, frame === 0 && d < spike * 0.62 ? C.white : col);
+      }
+    }
+  }, frame >= 3 ? null : INK));
+}
+
+/** Where a hit lands: frame 0 a white-hot star, 1 it bursts open, 2 shards, 3 sparks. */
+export function drawImpact(c, x, y, frame, big = false, color = C.gold) {
+  if (frame < 0 || frame > 3) return;
+  blit(c, impactSprite(frame, !!big, color), x, y);
+}
+
 // ---- chibi LeBron --------------------------------------------------------------------------------------
 
 const EYE = ['..#####..', '.#######.', '#########', '#ww######', '#www#####', '#ww######', '#########', '####bb###', '###bbbbw#', '##bbbbbb#', '.#bbbbb#.', '..#####..'];
@@ -1103,6 +1446,7 @@ const EYE_SAD = ['##.....', '.###...', '...###.', '.###...', '##.....'];
 const MOUTH_CALM = ['#..##..#', '.##..##.'];
 const MOUTH_OPEN = ['##########', '#rrrrrrrr#', '.#rrrrrr#.', '.#rrttrr#.', '..#tttt#..', '...####...'];
 const MOUTH_SAD = ['.####.', '#....#'];
+const MOUTH_SMIRK = ['.......#', '#.....#.', '.#####..'];
 const SHOE = ['..wwwww.....', '.wwwwwwww...', 'wwwwwwwwwww.', 'wwwwwwwwwwww', 'pppppppppppp'];
 const DROP = ['..b..', '.bbb.', 'bbbbb', 'bwbbb', 'bbbbb', '.bbb.'];
 const DIGITS = { 2: ['###', '..#', '###', '#..', '###'], 3: ['###', '..#', '###', '..#', '###'] };
@@ -1114,12 +1458,14 @@ const BH = 160;
 const body = typeof document === 'undefined' ? null : new Pix(BW, BH, 68, 146);
 const part = typeof document === 'undefined' ? null : new Pix(BW, BH, 68, 146);
 
-/** Draw one body part into a scratch buffer, outline it, and lay it over the rest. dy shifts it. */
-function layer(fn, dy = 0) {
+/** Draw one body part into a scratch buffer, outline it, and lay it over the rest. dy (and dx) shift it. */
+function layer(fn, dy = 0, dx = 0) {
   part.clear();
   part.oy = 146 + dy;
+  part.ox = 68 + dx;
   fn(part);
   part.oy = 146;
+  part.ox = 68;
   part.outline(INK);
   part.onto(body);
 }
@@ -1199,12 +1545,20 @@ function head(p, mood, blink, shades, glint) {
   p.rect(14, -62, 5, 2, '#e07a86');
 
   const sad = mood === 'sad';
+  const fierce = mood === 'fierce' || mood === 'kiai'; // brawl: game face on
   const lift = mood === 'happy' || mood === 'hype' ? -1 : 0;
   if (sad) { // worried brows
     p.rect(-15, -78, 4, 2, C.hair);
     p.rect(-11, -80, 4, 2, C.hair);
     p.rect(11, -78, 4, 2, C.hair);
     p.rect(7, -80, 4, 2, C.hair);
+  } else if (fierce) { // knitted brows, low toward the nose
+    p.rect(-16, -81, 3, 2, C.hair);
+    p.rect(-13, -80, 3, 2, C.hair);
+    p.rect(-10, -79, 3, 2, C.hair);
+    p.rect(13, -81, 3, 2, C.hair);
+    p.rect(10, -80, 3, 2, C.hair);
+    p.rect(7, -79, 3, 2, C.hair);
   } else {
     p.rect(-15, -79 + lift, 8, 2, C.hair);
     p.rect(7, -79 + lift, 8, 2, C.hair);
@@ -1240,32 +1594,55 @@ function head(p, mood, blink, shades, glint) {
     p.art(6, -75, eye, EYE_PAL);
     p.rect(-17, -73, 2, 1, INK); // lashes
     p.rect(15, -73, 2, 1, INK);
+    if (fierce) { // lids down a little: focused
+      p.rect(-15, -75, 9, 2, SK);
+      p.rect(6, -75, 9, 2, SK);
+      p.rect(-16, -73, 11, 1, '#2a1832');
+      p.rect(5, -73, 11, 1, '#2a1832');
+    }
   }
 
-  if (mood === 'happy' || mood === 'hype') p.art(-5, -63, MOUTH_OPEN, MOUTH_PAL);
+  if (mood === 'happy' || mood === 'hype' || mood === 'kiai') p.art(-5, -63, MOUTH_OPEN, MOUTH_PAL);
   else if (sad) p.art(-3, -60, MOUTH_SAD, MOUTH_PAL);
+  else if (fierce) p.art(-4, -62, MOUTH_SMIRK, MOUTH_PAL);
   else p.art(-4, -61, MOUTH_CALM, MOUTH_PAL);
   if (sad) p.art(21, -96, DROP, { b: '#bfe6f5', w: C.white });
 }
 
-/**
- * Chibi LeBron, feet at (x, y).
- * o.pose: 'idle' | 'tap' | 'hold' | 'chalk' | 'oops' | 'point' | 'dribble' | 'punch' | 'kick' | 'upper' | 'lift',
- *   with o.k its 0..1 progress; o.mood: 'calm' | 'happy' | 'sad' | 'hype';
- * o.push: 0..1, how far the dribbling hand is pushed down; o.shades: sunglasses; o.dir: -1 faces left.
- */
-export function drawBron(c, x, y, o = {}) {
-  x = Math.round(x);
-  y = Math.round(y);
+function shorts(p) {
+  p.rect(-13, -27, 26, 9, C.purple);
+  p.rect(-13, -18, 12, 3, C.purple);
+  p.rect(1, -18, 12, 3, C.purple);
+  p.rim(C.purple, C.purpleDeep, 0, 1, 1);
+  p.rim(C.purple, C.purpleDeep, 1, 0, 2);
+  p.rect(-12, -26, 2, 10, C.gold);
+  p.rect(9, -26, 2, 10, C.gold);
+}
+
+function jersey(p, flip) {
+  p.rect(-12, -46, 24, 21, C.gold);
+  p.rect(-10, -48, 20, 2, C.gold);
+  p.rim(C.gold, C.goldDeep, 1, 0, 2);
+  p.rim(C.gold, C.goldDeep, 0, 1, 1);
+  p.rect(-12, -44, 1, 12, C.purple);
+  p.rect(11, -44, 1, 12, C.purple);
+  // the number is typed backwards when he faces left, so that the mirrored sprite still reads 23
+  [...(flip ? '32' : '23')].forEach((ch, i) => {
+    DIGITS[ch].forEach((row, r) => {
+      for (let b = 0; b < 3; b++) if (row[flip ? 2 - b : b] === '#') p.rect(-7 + i * 8 + b * 2, -42 + r * 2, 2, 2, C.purple);
+    });
+  });
+}
+
+/** The everyday poses (flow, echo, title, results). Returns how far the sprite is raised. */
+function renderBase(o) {
   const { pose = 'idle', k = 0, mood = 'calm', blink = false, bounce = 0, push = 0, shades = false, dir = 1 } = o;
   const flip = dir < 0;
-  body.clear();
 
   const up = pose === 'chalk' ? clamp(Math.min(k / 0.18, (1 - k) / 0.22)) : 0;
   const hop = pose === 'chalk' ? Math.round(Math.sin(clamp(k / 0.5) * Math.PI) * 6) : 0;
   const bob = bounce > 0.55 ? 1 : 0; // the whole body pops up a pixel on the beat
   const nod = bounce > 0.8 ? -1 : 0; // and the head one more
-  const hit = clamp(Math.min(k / 0.25, (1 - k) / 0.35)); // how far a strike is thrown
 
   // ---- where the elbows and hands are
   const shB = [-10, -41];
@@ -1274,7 +1651,6 @@ export function drawBron(c, x, y, o = {}) {
   let hdB = [-15, -23];
   let elF = [24, -32];
   let hdF = [46, -42];
-  let foot = null;
   if (pose === 'tap') {
     const p = Math.sin(clamp(k) * Math.PI);
     elF = [24 + 3 * p, -32 - 2 * p];
@@ -1301,81 +1677,192 @@ export function drawBron(c, x, y, o = {}) {
   } else if (pose === 'dribble') {
     elF = [28, -38 + push * 3];
     hdF = [48, -47 + push * 9];
-  } else if (pose === 'punch') {
-    elF = mix([22, -36], [30, -41], hit);
-    hdF = mix([30, -44], [56, -42], hit);
-    elB = [-20, -36];
-    hdB = [-12, -44];
-  } else if (pose === 'upper') {
-    elF = mix([22, -34], [26, -46], hit);
-    hdF = mix([32, -36], [34, -74], hit);
-    elB = [-20, -34];
-    hdB = [-14, -42];
-  } else if (pose === 'kick') {
-    foot = mix([12, -8], [36, -24], hit);
-    elF = [22, -40];
-    hdF = [30, -50];
-    elB = [-22, -38];
-    hdB = [-32, -46];
-  } else if (pose === 'lift') { // holding something over his head
-    elB = [-32, -62];
-    hdB = [-18, -98];
-    elF = [32, -62];
-    hdF = [18, -98];
   }
-  const armsBehind = pose === 'chalk' || pose === 'lift';
-  const lift = pose === 'lift';
+  const armsBehind = pose === 'chalk';
 
-  layer((p) => arm(p, shB, elB, hdB, false, lift ? 'none' : 'fist'));
-  if (armsBehind) layer((p) => arm(p, shF, elF, hdF, true, lift ? 'none' : 'fist'));
+  layer((p) => arm(p, shB, elB, hdB, false, 'fist'));
+  if (armsBehind) layer((p) => arm(p, shF, elF, hdF, true, 'fist'));
 
   layer((p) => { // legs, socks, shoes
     p.rect(-10, -16, 6, 11, C.skin);
     p.rect(-10, -9, 6, 4, C.cream);
     p.art(-13, -5, SHOE, { w: C.cream, p: C.purple });
-    if (foot) { // the kicking leg, with its sock and shoe
-      const sock = mix([7, -17], foot, 0.62);
-      p.cap(7, -17, foot[0], foot[1], 3.2, C.skin);
-      p.cap(sock[0], sock[1], foot[0], foot[1], 3.2, C.cream);
-      p.ell(foot[0] + 3, foot[1], 6.5, 3.6, C.cream);
-      p.rect(Math.round(foot[0]) - 3, Math.round(foot[1]) + 2, 12, 1, C.purple);
-    } else {
-      p.rect(4, -16, 6, 11, C.skin);
-      p.rect(4, -9, 6, 4, C.cream);
-      p.art(1, -5, SHOE, { w: C.cream, p: C.purple });
-    }
+    p.rect(4, -16, 6, 11, C.skin);
+    p.rect(4, -9, 6, 4, C.cream);
+    p.art(1, -5, SHOE, { w: C.cream, p: C.purple });
     p.rim(C.cream, C.creamShade, 1, 0, 1);
   });
-  layer((p) => { // shorts
-    p.rect(-13, -27, 26, 9, C.purple);
-    p.rect(-13, -18, 12, 3, C.purple);
-    p.rect(1, -18, 12, 3, C.purple);
-    p.rim(C.purple, C.purpleDeep, 0, 1, 1);
-    p.rim(C.purple, C.purpleDeep, 1, 0, 2);
-    p.rect(-12, -26, 2, 10, C.gold);
-    p.rect(9, -26, 2, 10, C.gold);
-  });
-  layer((p) => { // jersey
-    p.rect(-12, -46, 24, 21, C.gold);
-    p.rect(-10, -48, 20, 2, C.gold);
-    p.rim(C.gold, C.goldDeep, 1, 0, 2);
-    p.rim(C.gold, C.goldDeep, 0, 1, 1);
-    p.rect(-12, -44, 1, 12, C.purple);
-    p.rect(11, -44, 1, 12, C.purple);
-    // the number is typed backwards when he faces left, so that the mirrored sprite still reads 23
-    [...(flip ? '32' : '23')].forEach((ch, i) => {
-      DIGITS[ch].forEach((row, r) => {
-        for (let b = 0; b < 3; b++) if (row[flip ? 2 - b : b] === '#') p.rect(-7 + i * 8 + b * 2, -42 + r * 2, 2, 2, C.purple);
-      });
-    });
-  });
+  layer(shorts);
+  layer((p) => jersey(p, flip));
   layer((p) => head(p, mood, blink, shades, bounce > 0.5), nod + (pose === 'oops' ? 1 : 0));
-  if (lift) layer((p) => fists(p, hdB, hdF));
   layer((p) => crownShape(p, 2, -100), nod + (bounce > 0.3 ? -1 : 0));
   if (!armsBehind) layer((p) => arm(p, shF, elF, hdF, true, pose === 'hold' ? 'palm' : pose === 'point' ? 'finger' : 'fist'));
+  return { lift: hop + bob, shadow: hop, flip };
+}
+
+// ---- brawl: the fighting rig ---------------------------------------------------------------------------
+//
+// A fight pose is a handful of numbers, so poses can be blended: sink lowers the upper body (bent knees),
+// tl and lean push the torso and the head toward the target, lift raises him off the floor, footB/footF
+// are where the feet are planted and kick is the front foot in the air. Elbows and hands are given for a
+// standing body; the crouch and the lean carry them along. All of it faces right; dir -1 mirrors it.
+
+const BRAWL_POSES = new Set(['guard', 'punch', 'cross', 'kick', 'upper', 'rise', 'pass', 'spin', 'handle', 'shoot', 'lift', 'bonk']);
+const ease = (u) => u * u * (3 - 2 * u);
+
+const GUARD = {
+  sink: 2, lean: 0, tl: 0, lift: 0, footB: -13, footF: 10, kick: null,
+  elB: [-21, -33], hdB: [-17, -47], elF: [21, -33], hdF: [20, -48], handB: 'fist', handF: 'fist',
+};
+const COIL = { ...GUARD, sink: 3, lean: -1, elF: [18, -33], hdF: [14, -45], hdB: [-15, -48] }; // wound up, just before a hit
+const RIG = {
+  punch: { sink: 3, lean: 2, tl: 1, footB: -16, footF: 13, elB: [-19, -34], hdB: [-13, -47], elF: [25, -35], hdF: [36, -28] },
+  cross: { sink: 3, lean: 3, tl: 2, footB: -17, footF: 12, elB: [11, -36], hdB: [33, -29], elF: [19, -37], hdF: [13, -48] },
+  kick: { sink: 0, lean: -2, tl: -1, lift: 1, footB: -8, footF: 6, kick: [34, -17], elB: [-24, -38], hdB: [-33, -31], elF: [20, -39], hdF: [18, -50] },
+  upper: { sink: 5, lean: 1, tl: 1, footB: -14, footF: 11, elB: [-19, -34], hdB: [-13, -47], elF: [21, -31], hdF: [31, -28] },
+  upperTop: { sink: 0, lean: 1, tl: 1, lift: 5, footB: -9, footF: 7, elB: [-22, -36], hdB: [-27, -29], elF: [27, -53], hdF: [30, -74] },
+  rise: { sink: 6, lean: 1, tl: 1, footB: -14, footF: 11, elB: [-19, -34], hdB: [-13, -47], elF: [21, -30], hdF: [31, -27] },
+  riseTop: { sink: 0, lean: 0, tl: 0, lift: 16, footB: -6, footF: 6, elB: [-24, -34], hdB: [-30, -26], elF: [24, -58], hdF: [26, -83] },
+  pass: { sink: 3, lean: 3, tl: 2, footB: -17, footF: 14, elB: [10, -38], hdB: [32, -36], handB: 'palm', elF: [24, -38], hdF: [36, -37], handF: 'palm' },
+  spin: { sink: 2, lean: 2, tl: 1, footB: 1, footF: 13, elB: [-16, -34], hdB: [-8, -44], elF: [26, -37], hdF: [40, -32] },
+  bonk: { sink: 1, lean: -3, tl: -1, footB: -15, footF: 8, elB: [-22, -34], hdB: [-30, -27], elF: [22, -32], hdF: [30, -25] },
+  handle: { sink: 3, lean: 1, tl: 1, footB: -14, footF: 11, elB: [-22, -36], hdB: [-29, -30], elF: [27, -41], hdF: [37, -50] },
+  shoot: { sink: 0, lean: 0, tl: 0, footB: -5, footF: 5, elB: [-15, -60], hdB: [-7, -80], elF: [24, -62], hdF: [28, -86], handF: 'palm' },
+  lift: { sink: 0, footB: -10, footF: 7, elB: [-32, -62], hdB: [-18, -98], elF: [32, -62], hdF: [18, -98], handB: 'none', handF: 'none' },
+};
+for (const key in RIG) RIG[key] = { ...GUARD, ...RIG[key] };
+
+function mixRig(a, b, u) {
+  const r = {};
+  for (const key in a) {
+    const p = a[key];
+    const q = b[key];
+    if (Array.isArray(p) && Array.isArray(q)) r[key] = mix(p, q, u);
+    else if (typeof p === 'number') r[key] = lerp(p, q, u);
+    else r[key] = u < 0.5 ? p : q;
+  }
+  if (b.kick && !a.kick) r.kick = u > 0.3 ? mix([a.footF + 4, -8], b.kick, clamp((u - 0.3) / 0.7)) : null;
+  return r;
+}
+
+/** How far into a strike he is: thrown at once (k = 0 is the hit), held, then eased back to guard. */
+export const strikeReach = (k) => (k < 0.3 ? 1 : 1 - ease(clamp((k - 0.3) / 0.7)));
+
+function rigFor(pose, k, o) {
+  const guard = mixRig(GUARD, COIL, clamp(o.load ?? 0));
+  if (pose === 'guard') return guard;
+  if (pose === 'handle') { // dribbling whatever he caught: the hand rides the top of the bounce
+    const push = clamp(o.push ?? 0);
+    return { ...RIG.handle, elF: [27, -41 + 6 * push], hdF: [37, -50 + 13 * push] };
+  }
+  if (pose === 'lift') return RIG.lift;
+  if (pose === 'shoot') { // a jump shot: arms go up, he leaves the floor, follows through, lands
+    const r = { ...RIG.shoot, lift: Math.round(Math.sin(Math.PI * clamp(k / 0.75)) * 10) };
+    return mixRig(mixRig(guard, r, ease(clamp(k / 0.18))), guard, k > 0.75 ? ease((k - 0.75) / 0.25) : 0);
+  }
+  let hit = RIG[pose] ?? RIG.punch;
+  if (pose === 'upper' || pose === 'rise') hit = mixRig(hit, RIG[`${pose}Top`], ease(clamp(k / 0.28)));
+  return mixRig(guard, hit, strikeReach(k));
+}
+
+function stanceLegs(p, R, sink, tl) {
+  const hy = -17 + sink;
+  const leg = (hx, fx) => {
+    p.cap(hx, hy, fx, -7, 3, C.skin);
+    const s = mix([hx, hy], [fx, -7], 0.55);
+    p.cap(s[0], s[1], fx, -7, 3, C.cream);
+    p.art(Math.round(fx) - 6, -5, SHOE, { w: C.cream, p: C.purple });
+  };
+  leg(-6 + tl, R.footB);
+  if (R.kick) { // the kicking leg, with its sock and shoe
+    const f = R.kick;
+    const hx = 6 + tl;
+    const sock = mix([hx, hy], f, 0.62);
+    p.cap(hx, hy, f[0], f[1], 3.2, C.skin);
+    p.cap(sock[0], sock[1], f[0], f[1], 3.2, C.cream);
+    p.ell(f[0] + 3, f[1], 6.5, 3.6, C.cream);
+    p.rect(Math.round(f[0]) - 3, Math.round(f[1]) + 2, 12, 1, C.purple);
+  } else {
+    leg(6 + tl, R.footF);
+  }
+  p.rim(C.cream, C.creamShade, 1, 0, 1);
+}
+
+/** The fight poses. o.load (0..1) winds up the guard; o.push (0..1) is the dribbling hand. */
+function renderBrawl(o) {
+  const { pose = 'guard', k = 0, mood = 'fierce', blink = false, bounce = 0, shades = false, dir = 1 } = o;
+  const flip = dir < 0;
+  const R = rigFor(pose, clamp(k), o);
+  const sink = Math.round(R.sink);
+  const lean = Math.round(R.lean);
+  const tl = Math.round(R.tl);
+  const nod = bounce > 0.8 ? -1 : 0;
+  const at = (pt) => [pt[0] + tl, pt[1] + sink];
+  const shB = [-10 + tl, -41 + sink];
+  const shF = [10 + tl, -41 + sink];
+  const behind = pose === 'lift';
+
+  layer((p) => arm(p, shB, at(R.elB), at(R.hdB), false, R.handB));
+  if (behind) layer((p) => arm(p, shF, at(R.elF), at(R.hdF), true, 'none'));
+  layer((p) => stanceLegs(p, R, sink, tl));
+  layer(shorts, sink, tl);
+  layer((p) => jersey(p, flip), sink, tl);
+  layer((p) => head(p, mood, blink, shades, bounce > 0.5), sink + nod, lean);
+  if (behind) layer((p) => fists(p, at(R.hdB), at(R.hdF)));
+  layer((p) => crownShape(p, 2, -100), sink + nod + (bounce > 0.3 ? -1 : 0), lean);
+  if (!behind) layer((p) => arm(p, shF, at(R.elF), at(R.hdF), true, R.handF));
+  const lift = Math.round(R.lift);
+  return { lift, shadow: Math.min(8, lift >> 1), flip };
+}
+
+let ghostCv = null;
+
+/**
+ * Chibi LeBron, feet at (x, y).
+ * o.pose: 'idle' | 'tap' | 'hold' | 'chalk' | 'oops' | 'point' | 'dribble', or a fight pose:
+ *   'guard' | 'punch' | 'cross' | 'kick' | 'upper' | 'rise' | 'pass' | 'spin' | 'handle' | 'shoot' | 'lift' | 'bonk',
+ *   with o.k its 0..1 progress; o.mood: 'calm' | 'happy' | 'sad' | 'hype' | 'fierce' | 'kiai';
+ * o.push: 0..1, how far the dribbling hand is pushed down; o.shades: sunglasses; o.dir: -1 faces left;
+ * o.load: 0..1, how wound up the guard is.
+ */
+export function drawBron(c, x, y, o = {}) {
+  drawBronFx(c, x, y, o, null);
+}
+
+/**
+ * drawBron with after-images: ghosts = [{ dx, dy, color, alpha }], flat silhouettes of this same frame
+ * stamped (dx, dy) pixels away, behind him.
+ */
+export function drawBronFx(c, x, y, o = {}, ghosts = null) {
+  x = Math.round(x);
+  y = Math.round(y);
+  body.clear();
+  const { lift, shadow, flip } = BRAWL_POSES.has(o.pose) ? renderBrawl(o) : renderBase(o);
 
   c.fillStyle = 'rgba(30,14,48,.35)';
-  c.fillRect(x - 23 + hop, y, 46 - hop * 2, 2);
-  c.fillRect(x - 18 + hop, y + 2, 36 - hop * 2, 1);
-  blit(c, { cv: body.canvas(), ox: 68, oy: 146 }, x, y - hop - bob, flip);
+  c.fillRect(x - 23 + shadow, y, 46 - shadow * 2, 2);
+  c.fillRect(x - 18 + shadow, y + 2, 36 - shadow * 2, 1);
+  const s = { cv: body.canvas(), ox: 68, oy: 146 };
+  if (ghosts?.length) {
+    if (!ghostCv) {
+      ghostCv = document.createElement('canvas');
+      ghostCv.width = BW;
+      ghostCv.height = BH;
+    }
+    const gx = ghostCv.getContext('2d');
+    const a0 = c.globalAlpha;
+    for (const gh of ghosts) {
+      if (gh.alpha <= 0) continue;
+      gx.globalCompositeOperation = 'copy';
+      gx.drawImage(s.cv, 0, 0);
+      gx.globalCompositeOperation = 'source-in';
+      gx.fillStyle = gh.color;
+      gx.fillRect(0, 0, BW, BH);
+      gx.globalCompositeOperation = 'source-over';
+      c.globalAlpha = a0 * gh.alpha;
+      blit(c, { cv: ghostCv, ox: 68, oy: 146 }, x + Math.round(gh.dx ?? 0), y - lift + Math.round(gh.dy ?? 0), flip);
+    }
+    c.globalAlpha = a0;
+  }
+  blit(c, s, x, y - lift, flip);
 }

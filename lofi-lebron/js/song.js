@@ -16,6 +16,9 @@ export const mtof = (m) => 440 * 2 ** ((m - 69) / 12);
 const QUAL = {
   '': [0, 4, 7], m: [0, 3, 7], 7: [4, 7, 10], m7: [3, 7, 10], maj7: [4, 7, 11],
   9: [4, 7, 10, 14], m9: [3, 7, 10, 14], maj9: [4, 7, 11, 14], 13: [4, 10, 14, 21], add9: [0, 4, 7, 14],
+  6: [0, 4, 7, 9], m6: [0, 3, 7, 9], 69: [4, 7, 9, 14], sus4: [0, 5, 7], sus2: [0, 2, 7], '7sus4': [5, 7, 10],
+  dim: [0, 3, 6], dim7: [0, 3, 6, 9], m7b5: [3, 6, 10], aug: [0, 4, 8], '7b9': [4, 10, 13], '7#9': [4, 10, 15],
+  11: [7, 10, 14, 17], m11: [3, 10, 14, 17], madd9: [0, 3, 7, 14], 'maj7#11': [4, 11, 14, 18], 5: [0, 7, 12],
 };
 const fold = (n, lo, hi) => {
   while (n < lo) n += 12;
@@ -24,9 +27,9 @@ const fold = (n, lo, hi) => {
 };
 
 /** 'Dm9' -> a bass note and a close voicing around middle C. */
-function chord(sym) {
+function chord(sym, extra = {}) {
   const m = /^([A-G])([#b]?)(.*)$/.exec(sym);
-  const iv = m && QUAL[m[3]];
+  const iv = m && (extra[m[3]] ?? QUAL[m[3]]);
   if (!iv) throw new Error(`unknown chord "${sym}"`);
   const pc = SEMI[m[1]] + (m[2] === '#' ? 1 : m[2] === 'b' ? -1 : 0);
   const notes = [...new Set(iv.map((i) => fold(48 + pc + i, 53, 64)))].sort((a, b) => a - b);
@@ -216,7 +219,16 @@ function parseBar(tr, bar, src) {
   return out;
 }
 
-function prepare(def) {
+/**
+ * Turn a track definition into a playable track (adds timing, parsed chords and melody, echo phrases).
+ * Besides the fields used by the built-in tracks, a definition may carry:
+ *   arrange(ctx)  — its own arrangement function, same contract as the STYLE functions below
+ *   patches       — its own synth patches by name (same fields as PATCH in audio.js)
+ *   kitDef        — { kick, snare, hat } overriding parts of its drum kit (same shapes as the tables in audio.js)
+ *   trim          — a loudness fader for the whole track (default: its kit's)
+ *   quals         — extra chord qualities, e.g. { '7alt': [4, 10, 13, 20] }
+ */
+export function prepareTrack(def) {
   const tr = { ...def };
   tr.beat = 60 / def.bpm;
   tr.bar = tr.beat * 4;
@@ -236,7 +248,7 @@ function prepare(def) {
   tr.rows = def.sheet.map(([sec, sym], bar) => {
     idx = sec === prev ? idx + 1 : 0;
     prev = sec;
-    return { bar, sec, idx, ch: chord(sym) };
+    return { bar, sec, idx, ch: chord(sym, def.quals) };
   });
   tr.melody = def.sheet.flatMap(([, , mel], bar) => parseBar(tr, bar, mel));
   // echo mode: the cat calls on even bars and you answer on the next. Tracks without
@@ -249,7 +261,7 @@ function prepare(def) {
   return tr;
 }
 
-export const TRACKS = DEFS.map(prepare);
+export const TRACKS = DEFS.map(prepareTrack);
 
 /**
  * Notes the player has to hit in flow and brawl. level 1 = on-beat notes only,
@@ -411,7 +423,7 @@ export function buildSongEvents(tr, mode = 'flow', level = 3) {
         }
       }
     } else {
-      STYLE[tr.style]({ ...row, add });
+      (tr.arrange ?? STYLE[tr.style])({ ...row, add, up, tr });
     }
   }
   const lead = (n, o = {}) => ev.push({ t: n.t, k: 'v', patch: tr.lead, m: n.midi, dur: Math.max(0.12, (n.tEnd - n.t) * 0.92), echo: true, ...o });

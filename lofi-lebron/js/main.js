@@ -9,12 +9,15 @@
 // no smoothing. Text is drawn over it at full resolution, in a 960x540 space.
 
 import {
-  W, H, FLOOR, RIM, C, clamp, lerp, label, panel, backdrop,
+  W, H, FLOOR, RIM, C, clamp, lerp, label, panel, backdrop, themeOf,
   drawSky, drawLights, drawBand, drawRing, drawFloorRing, drawCrown, drawBall, drawMiniBall, drawRibbon, drawNote,
   drawRimBack, drawRimFront, drawBoombox, drawCat, drawPetals, drawVignette,
   drawDanceFloor, drawMirrorBall, drawEnemy, drawPow, drawBron,
+  drawBronFx, drawStrikeZone, drawSmear, drawImpact, strikeReach, ENEMY_TOP,
 } from './art.js';
-import { TRACKS, buildChart, buildEcho } from './song.js';
+import { buildChart, buildEcho } from './song.js';
+import { TRACKS } from './tracks/index.js';
+import { MAPS } from './maps/index.js';
 import { Band } from './audio.js';
 
 const TAU = Math.PI * 2;
@@ -23,7 +26,7 @@ const AUTO = new URLSearchParams(location.search).has('auto'); // ?auto = watch 
 const GAMES = [
   { id: 'flow', name: 'flow', blurb: 'tap the melody as it rolls in', how: 'tap SPACE as each ball lands in the ring · hold it down for ribbons' },
   { id: 'echo', name: 'echo', blurb: 'listen, then dribble it back', how: 'the cat plays a rhythm · on your turn, dribble it back with SPACE' },
-  { id: 'brawl', name: 'brawl', blurb: 'fight the bricks on the beat', how: 'tap SPACE as each brick steps into a floor ring · hold SPACE to lift the big ones' },
+  { id: 'brawl', name: 'brawl', blurb: 'fight the bricks on the beat', how: 'tap SPACE as each brick lands in a floor ring · hold SPACE to dribble the big ones' },
 ];
 
 // blurb: [in flow, in echo, in brawl]
@@ -49,7 +52,24 @@ const JUDGE = {
 };
 const FUNK = ['funky!', 'smooth!', 'groovy!', 'perfect!']; // what a perfect is called during disco fever
 const NEON = [C.pink, C.teal, C.gold, C.lav];
-const STRIKES = ['punch', 'kick', 'upper'];
+// brawl: the moves he throws, picked by how hot the run is (warming up, combo 10+, combo 25+ or disco fever)
+const MOVES = [
+  ['punch', 'cross', 'kick', 'upper'],
+  ['punch', 'cross', 'kick', 'pass', 'upper', 'spin'],
+  ['pass', 'spin', 'kick', 'upper', 'cross', 'pass', 'punch', 'spin'],
+];
+// lunge: how far he steps in; dur: the move after its hit-stop; ko: how the brick flies [vx, vy, gravity, quarter turns a second]
+const MOVE = {
+  punch: { lunge: 7, dur: 0.24, ko: [250, -235, 560, 10] },
+  cross: { lunge: 9, dur: 0.26, ko: [290, -205, 560, 12] },
+  kick: { lunge: 3, dur: 0.3, ko: [190, -340, 640, 16] },
+  upper: { lunge: 6, dur: 0.32, ko: [35, -560, 240, 8] }, // straight up and out of sight
+  pass: { lunge: 8, dur: 0.28, ko: [470, -25, 0, 0] }, // a chest pass: the ball blasts it flat off the screen
+  spin: { lunge: 5, dur: 0.34, ko: [330, -230, 600, 20] },
+  rise: { lunge: 6, dur: 0.5, ko: null }, // the crown finisher: into the hoop
+};
+const STRIKES = MOVES[0]; // shadow-boxing on the title screen
+const FEVER_FX = ['#ff78be', '#78ebe1', '#ffd26e']; // neon for strikes during disco fever
 
 // where things stand, in art pixels
 const BRON_X = 71;
@@ -65,9 +85,10 @@ const BRAWL_X = 236; // brawl: he stands mid-court
 const REACH = 40; // and strikes this far to either side
 const MARCH = 125; // how fast enemies walk, px/s
 const MIRROR = { x: 118, y: 52 };
-// title screen: three selector rows and a start button (art pixels)
-const ROW = { x: 136, w: 248, y: 104, h: 20, gap: 23 };
-const START = { x: 180, y: 181, w: 160, h: 24 };
+// title screen: four selector rows and a start button (art pixels)
+const ROWS = 4;
+const ROW = { x: 136, w: 248, y: 96, h: 19, gap: 21 };
+const START = { x: 180, y: 184, w: 160, h: 23 };
 const TCX = 520; // centre of the title column, in text units
 
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -113,6 +134,7 @@ const S = {
   track: stored('track', TRACKS.length),
   game: stored('game', GAMES.length),
   vibe: stored('vibe', VIBES.length),
+  map: stored('map', MAPS.length + 1), // 0 = the track's home court, otherwise MAPS[map - 1]
   tr: null, // the track being played
   notes: [], phrases: [], bars: {},
   score: 0, shown: 0, combo: 0, maxCombo: 0, comboPop: 0,
@@ -128,9 +150,14 @@ const S = {
 };
 S.tr = TRACKS[S.track];
 
-const fx = { parts: [], shots: [], kos: [], pops: [], rings: [], banner: null, slam: null, pow: null };
-const cam = { kick: 0, shake: 0 };
-const bron = { pose: 'idle', poseT0: 0, poseDur: 1, dir: 1, mood: 'calm', moodUntil: 0, nextBlink: 2, blinkUntil: 0 };
+const fx = {
+  parts: [], shots: [], kos: [], pops: [], rings: [], banner: null, slam: null, pow: null,
+  impacts: [], lines: null, focus: null, flash: null, dizzy: null, // brawl
+};
+const cam = { kick: 0, shake: 0, px: 0, pUntil: 0 }; // px: brawl's sideways jolt toward a hit, until pUntil
+// stop: seconds a pose holds still on its first frame (brawl's hit-stop; the song never stops)
+const bron = { pose: 'idle', poseT0: 0, poseDur: 1, stop: 0, dir: 1, mood: 'calm', moodUntil: 0, nextBlink: 2, blinkUntil: 0, col: C.cream };
+const bs = { lastHit: -9, lastMove: '', bounces: 0 }; // brawl bookkeeping, for show only
 const ui = { pauseBtn: { x: 453, y: 243, w: 18, h: 18 } };
 let spaceDown = false;
 let pointerHeld = false;
@@ -138,6 +165,8 @@ let pointerHeld = false;
 const gameId = () => GAMES[S.game].id;
 const isEcho = () => gameId() === 'echo';
 const isBrawl = () => gameId() === 'brawl';
+/** The map to draw: the one picked on the title screen, or the track's own. */
+const mapFor = (tr) => (S.map ? MAPS[S.map - 1].id : tr.theme);
 const bestKey = () => `best.${TRACKS[S.track].id}.${gameId()}.${VIBES[S.vibe].id}`;
 const bronX = () => (isBrawl() && S.mode !== 'title' ? BRAWL_X : BRON_X);
 
@@ -187,17 +216,30 @@ function confetti() {
   }
 }
 
-/** Judgement words pop up next to the action; positions are in text units. */
+/** Brawl: little puffs of court dust where something lands. */
+function dust(x, y, n) {
+  for (let i = 0; i < n; i++) spawn('dust', x + rand(-10, 10), y - rand(0, 3), { vx: rand(-30, 30), vy: -rand(5, 25), max: rand(0.25, 0.45), color: C.cream });
+}
+
+/** Brawl: chips knocked off a brick, flying the way it was hit. */
+function chips(x, y, side, n, kind) {
+  const color = kind === 'king' ? C.goldDeep : kind === 'cone' ? C.ball : '#c8553d';
+  for (let i = 0; i < n; i++) spawn('chip', x, y + rand(-6, 6), { vx: side * rand(60, 200), vy: -rand(60, 210), g: 520, max: rand(0.4, 0.7), color });
+}
+
+/** Judgement words pop up next to the action; positions are in text units. In brawl, over the side that was hit. */
 function pop(text, color) {
-  const at = isEcho() ? [DRIB_X * 2 + 34, FLOOR * 2 - 150] : isBrawl() ? [BRAWL_X * 2 + 150, FLOOR * 2 - 236] : [TARGET_X * 2 + 34, LANE_Y * 2 - 58];
+  const at = isEcho() ? [DRIB_X * 2 + 34, FLOOR * 2 - 150] : isBrawl() ? [BRAWL_X * 2 + bron.dir * 150, FLOOR * 2 - 236] : [TARGET_X * 2 + 34, LANE_Y * 2 - 58];
   fx.pops.push({ text, color, t0: now, x: at[0], y: at[1] });
   if (fx.pops.length > 4) fx.pops.shift();
 }
 
-function setPose(pose, dur) {
+/** stop: seconds the pose holds its first frame before it plays (brawl's hit-stop). */
+function setPose(pose, dur, stop = 0) {
   bron.pose = pose;
   bron.poseT0 = now;
   bron.poseDur = dur;
+  bron.stop = stop;
 }
 
 function setMood(mood, dur) {
@@ -244,6 +286,9 @@ function startRun() {
   fx.banner = null;
   fx.slam = null;
   fx.pow = null;
+  fx.impacts.length = 0;
+  fx.lines = fx.focus = fx.flash = fx.dizzy = null;
+  bs.lastHit = -9;
   setPose('idle', 1);
   bron.dir = 1;
   bron.moodUntil = 0;
@@ -329,21 +374,7 @@ function hit(n, err) {
     const p = S.phrases[n.phrase];
     if (!p.done && !p.extras && p.notes.every((m) => m.state === 'hit')) cleanPhrase(p);
   } else if (isBrawl()) {
-    bron.dir = n.side;
-    const sx = BRAWL_X + n.side * (REACH - 8);
-    if (n.hold) {
-      n.state = 'holding'; // grabbed: he lifts it overhead until the hold ends
-      S.holding = n;
-    } else {
-      n.state = 'hit';
-      S.counts[q]++;
-      fx.kos.push({ kind: n.kind, x: BRAWL_X + n.side * REACH, y: FLOOR, vx: n.side * rand(150, 230), vy: -rand(210, 280), t0: now, flip: n.side < 0 });
-      if (bron.pose !== 'chalk') setPose(STRIKES[S.strike++ % 3], 0.26);
-    }
-    audio.sfxPunch(q);
-    burst(sx, FLOOR - 22, q);
-    fx.pow = { x: sx, y: FLOOR - 22, t0: now, big: q === 'perfect' };
-    if (q === 'perfect') cam.kick = 1;
+    brawlHit(n, q);
   } else {
     if (n.hold) {
       n.state = 'holding';
@@ -361,12 +392,80 @@ function hit(n, err) {
   if (q === 'perfect' && S.fever) cam.kick = 1;
   setMood('happy', 0.35);
   if (S.combo === 10 || S.combo % 25 === 0) {
-    if (!S.holding) setPose('chalk', 0.95);
+    if (!S.holding && !isBrawl()) setPose('chalk', 0.95); // in brawl the strike plays on; the chalk still flies
     setMood('hype', 1.1);
     fx.banner = { text: `${S.combo} combo!`, t0: now, color: C.gold };
     audio.sfxCombo();
     chalkToss();
   }
+}
+
+/** Brawl: how flashy he gets: 0 warming up, 1 from a 10 combo, 2 from a 25 combo or in disco fever. */
+const brawlTier = () => (S.fever || S.combo >= 25 ? 2 : S.combo >= 10 ? 1 : 0);
+const kindColor = (kind) => (kind === 'king' ? C.gold : kind === 'cone' ? C.pink : S.fever ? '#78f0e6' : C.cream);
+
+/** Brawl: where the enemy he is dribbling is at song time t. It bounces off the floor once a beat from the catch. */
+function heldAt(h, t) {
+  const u = ((((t - h.t) / S.tr.beat) % 1) + 1) % 1;
+  const top = ENEMY_TOP[h.kind];
+  const bh = Math.max(8, 48 - top); // so its head just meets his hand at the top of the bounce
+  return { x: BRAWL_X + h.side * (REACH - 3), y: FLOOR - Math.round(bh * 4 * u * (1 - u)), top };
+}
+
+/**
+ * Brawl: the show when a note is hit (the scoring already happened in hit()). A brick takes a strike and
+ * flies; a big one is caught and dribbled; the king brick gets the finisher and lands in the hoop.
+ */
+function brawlHit(n, q) {
+  const side = n.side;
+  bron.dir = side;
+  const ex = BRAWL_X + side * REACH; // the enemy is standing in its ring
+  const tier = brawlTier();
+  const col = S.fever ? pick(FEVER_FX) : C.gold;
+  bron.col = S.fever ? pick(FEVER_FX) : C.cream;
+  if (n.hold) { // caught: he dribbles it until the hold ends
+    n.state = 'holding';
+    S.holding = n;
+    bs.bounces = 0;
+    setPose('idle', 1);
+    fx.impacts.push({ x: ex, y: FLOOR - ENEMY_TOP[n.kind] - 1, t0: now, stop: 0.05, big: false, color: col });
+    audio.sfxSmack('pass', q);
+    audio.sfxDribble();
+    burst(ex, FLOOR - 30, q);
+    dust(ex, FLOOR, 5);
+    cam.px = side;
+    cam.pUntil = now + 0.05;
+    return;
+  }
+  n.state = 'hit';
+  S.counts[q]++;
+  let move;
+  if (n.crown) move = 'rise';
+  else if (now - bs.lastHit < 0.3) move = bs.lastMove === 'punch' ? 'cross' : 'punch'; // rapid fire: one-twos
+  else move = MOVES[tier][S.strike++ % MOVES[tier].length];
+  bs.lastHit = now;
+  bs.lastMove = move;
+  // hit-stop: he and the brick hold still a moment on contact (the song and the judging carry on)
+  const stop = n.crown ? 0.11 : q === 'perfect' ? 0.07 : q === 'great' ? 0.05 : 0.035;
+  setPose(move, MOVE[move].dur, stop);
+  const ix = ex - side * 9;
+  const iy = move === 'kick' ? FLOOR - 15 : FLOOR - 19;
+  fx.impacts.push({ x: ix, y: iy, t0: now, stop, big: n.crown || q === 'perfect' || tier >= 2, color: col });
+  if (n.crown) { // the finisher: an uppercut that launches the king brick through the hoop, landing on the next beat
+    sendShot(q === 'ok' ? 'great' : q, true, { slam: true, enemy: n.kind, x0: ex, y0: FLOOR - 16, hold: stop, flip: side < 0 });
+    cam.shake = 0.8;
+    fx.flash = { t0: now };
+    fx.focus = { t0: now, until: now + stop + 0.3, x: ex, y: FLOOR - 20 };
+  } else {
+    const [vx, vy, g, spin] = MOVE[move].ko;
+    fx.kos.push({ kind: n.kind, x: ex, y: FLOOR, vx: side * vx * rand(0.9, 1.1), vy: vy * rand(0.92, 1.08), g, spin, t0: now, stop, flip: side < 0, hops: 0, pinged: false });
+  }
+  if ((q === 'perfect' && tier >= 2) || move === 'pass' || n.crown) fx.lines = { t0: now, until: now + stop + 0.16, y: FLOOR - 20, dir: side, color: S.fever ? col : C.cream };
+  chips(ex - side * 6, iy, side, q === 'perfect' ? 5 : 3, n.kind);
+  cam.px = side * (q === 'perfect' ? 2 : 1);
+  cam.pUntil = now + stop + 0.034;
+  audio.sfxSmack(move, q);
+  burst(ix, iy, q);
 }
 
 /** Echo mode: every note of the phrase dribbled, no strays. LeBron cashes it in at the hoop. */
@@ -387,10 +486,11 @@ function miss(n) {
   S.counts.miss++;
   S.combo = 0;
   addGroove(JUDGE.miss.groove);
+  if (isBrawl()) bron.dir = n.side;
   pop(isBrawl() ? 'bonk…' : JUDGE.miss.text, JUDGE.miss.color);
   audio.sfxMiss();
-  if (isBrawl()) bron.dir = n.side;
-  setPose('oops', 0.45);
+  setPose(isBrawl() ? 'bonk' : 'oops', 0.45);
+  if (isBrawl()) fx.dizzy = { t0: now };
   setMood('sad', 0.6);
 }
 
@@ -401,18 +501,31 @@ function endHold(n, held) {
     S.counts[n.q]++;
     S.score += Math.round(150 * (n.crown ? 2 : 1) * multiplier());
     if (isBrawl()) {
-      // the king brick gets dunked; anything else is tossed back where it came from
-      if (n.crown) sendShot(n.q === 'ok' ? 'great' : n.q, true, { slam: true, enemy: n.kind, x0: BRAWL_X, y0: FLOOR - 116 });
-      else fx.kos.push({ kind: n.kind, x: BRAWL_X, y: FLOOR - 100, vx: n.side * rand(170, 230), vy: -rand(120, 180), t0: now, flip: n.side < 0 });
+      // off the dribble he scoops it up and lets it fly from over his head: anything else swishes, and the
+      // king brick gets the finisher, a leaping uppercut that sends it down through the hoop as a slam
+      const at = heldAt(n, S.songT);
+      sendShot(n.q === 'ok' ? 'great' : n.q, n.crown, {
+        slam: n.crown, enemy: n.kind, x0: BRAWL_X + n.side * (n.crown ? 24 : 6), y0: FLOOR - 112, from: { x: at.x, y: at.y - 16 }, flip: n.side < 0,
+      });
       audio.sfxWhoosh();
-      burst(BRAWL_X, FLOOR - 120, 'perfect');
+      burst(at.x, at.y - at.top, 'perfect');
+      if (n.crown) {
+        audio.sfxSmack('rise', n.q);
+        cam.shake = 0.6;
+        fx.flash = { t0: now };
+        fx.focus = { t0: now, until: now + 0.3, x: BRAWL_X + n.side * 24, y: FLOOR - 100 };
+        fx.lines = { t0: now, until: now + 0.18, y: FLOOR - 60, dir: n.side, color: S.fever ? pick(FEVER_FX) : C.gold };
+      }
     } else {
       sendShot(n.q, n.crown, { slam: n.crown }); // crown notes go in as a slam
       burst(TARGET_X, LANE_Y, 'perfect');
       audio.sfxTap('great');
     }
     setMood('happy', 0.4);
-    if (bron.pose !== 'chalk') setPose('point', 0.5);
+    if (!isBrawl()) {
+      if (bron.pose !== 'chalk') setPose('point', 0.5);
+    } else if (n.crown) setPose('rise', 0.5);
+    else setPose('shoot', 0.55);
   } else {
     n.state = 'dropped';
     n.deadAt = S.songT;
@@ -422,7 +535,7 @@ function endHold(n, held) {
     addGroove(-0.2);
     pop('dropped…', C.lav);
     audio.sfxMiss();
-    setPose('oops', 0.45);
+    setPose(isBrawl() ? 'bonk' : 'oops', 0.45);
     setMood('sad', 0.6);
   }
 }
@@ -521,7 +634,8 @@ function updateGame(dt) {
   if (h) {
     if (t >= h.end) endHold(h, true);
     else if (Math.random() < dt * 9) {
-      const at = isBrawl() ? [BRAWL_X + rand(-14, 14), FLOOR - 130] : [TARGET_X + rand(-13, 13), LANE_Y - rand(9, 15)];
+      const hb = isBrawl() ? heldAt(h, t) : null; // brawl: sparkles off whatever he is dribbling
+      const at = hb ? [hb.x + rand(-12, 12), hb.y - rand(4, hb.top)] : [TARGET_X + rand(-13, 13), LANE_Y - rand(9, 15)];
       spawn('star', at[0], at[1], { vx: rand(-20, 20), vy: rand(-65, -30), g: 80, max: 0.5, size: pick([1, 2]), color: h.crown ? C.gold : C.pink });
     }
   }
@@ -582,11 +696,13 @@ function toTitle() {
   S.combo = 0;
   fx.shots.length = 0;
   fx.kos.length = 0;
+  fx.impacts.length = 0;
+  fx.lines = fx.focus = fx.flash = fx.dizzy = null;
   fx.banner = null;
   bron.dir = 1;
 }
 
-/** Change the value on a title row: 0 = track, 1 = mode, 2 = vibe. */
+/** Change the value on a title row: 0 = track, 1 = mode, 2 = vibe, 3 = map. */
 function cycle(row, d) {
   if (row === 0) {
     S.track = (S.track + d + TRACKS.length) % TRACKS.length;
@@ -595,9 +711,12 @@ function cycle(row, d) {
   } else if (row === 1) {
     S.game = (S.game + d + GAMES.length) % GAMES.length;
     store.set('game', S.game);
-  } else {
+  } else if (row === 2) {
     S.vibe = (S.vibe + d + VIBES.length) % VIBES.length;
     store.set('vibe', S.vibe);
+  } else {
+    S.map = (S.map + d + MAPS.length + 1) % (MAPS.length + 1);
+    store.set('map', S.map);
   }
 }
 
@@ -620,6 +739,29 @@ function shotPos(s) {
   const d = el - dur;
   if (s.q === 'ok') return { x: tx - 60 * d, y: ty - 100 * d + 320 * d * d, a: d < 0.45 ? 1 : 0.5, u: 1, el };
   return { x: tx, y: ty + 75 * d + 260 * d * d, a: d < 0.26 ? 1 : d < 0.4 ? 0.5 : 0, u: 1, el };
+}
+
+/** Brawl: knocked-out bricks fly (once their hit-stop is over), bounce once, or twinkle away into the sky. */
+function updateKos(dt) {
+  for (const k of fx.kos) {
+    if (now - k.t0 < k.stop) continue;
+    k.x += k.vx * dt;
+    k.y += k.vy * dt;
+    k.vy += k.g * dt;
+    if (k.y > FLOOR && k.vy > 0 && k.hops < 1) {
+      k.y = FLOOR;
+      k.vy *= -0.42;
+      k.vx *= 0.75;
+      k.hops++;
+      dust(k.x, FLOOR, 4);
+    }
+    if (!k.pinged && k.y < -26) {
+      k.pinged = true;
+      spawn('twinkle', clamp(k.x, 8, W - 8), 7, { max: 0.45, color: C.cream });
+      audio.sfxTwinkle();
+    }
+  }
+  fx.kos = fx.kos.filter((k) => now - k.t0 < 1.8 && k.x > -50 && k.x < W + 50 && k.y < H + 50 && k.y > -90);
 }
 
 function updateFx(dt) {
@@ -676,7 +818,18 @@ function updateFx(dt) {
     }
   }
   fx.shots = fx.shots.filter((s) => now - s.t0 < S.tr.beat + 0.8);
-  fx.kos = fx.kos.filter((k) => now - k.t0 < 0.9);
+  updateKos(dt);
+  fx.impacts = fx.impacts.filter((m) => now - m.t0 < m.stop + 0.2);
+  if (fx.dizzy && now - fx.dizzy.t0 > 0.7) fx.dizzy = null;
+  const held = S.holding;
+  if (held && isBrawl() && S.mode === 'play') { // brawl: a dribble hits the court on every beat of the hold
+    const b = Math.floor((S.songT - held.t) / S.tr.beat);
+    if (b > bs.bounces) {
+      bs.bounces = b;
+      audio.sfxDribble();
+      dust(heldAt(held, S.songT).x, FLOOR, 3);
+    }
+  }
   fx.pops = fx.pops.filter((p) => now - p.t0 < 0.7);
   fx.rings = fx.rings.filter((r) => now - r.t0 < 0.4);
   if (fx.banner && now - fx.banner.t0 > 1.3) fx.banner = null;
@@ -818,31 +971,209 @@ function drawEchoStrip(t) {
   else drawNote(c, hx, y - 25, C.pink);
 }
 
-/** Brawl: floor rings either side of LeBron, and everything marching toward them. */
-function drawBrawl(t, pulse) {
-  for (const side of [-1, 1]) drawFloorRing(c, BRAWL_X + side * REACH, FLOOR + 2, pulse > 0.5, S.fever);
+/** Brawl: anime speed lines streaking away from a big hit. */
+function speedLines(L) {
+  c.fillStyle = L.color;
+  c.globalAlpha = now - L.t0 < (L.until - L.t0) * 0.6 ? 0.8 : 0.4;
+  for (let i = 0; i < 10; i++) {
+    const y = Math.round(L.y + rand(-42, 26));
+    const len = Math.round(rand(24, 120));
+    const x0 = Math.round(BRAWL_X + L.dir * (REACH + rand(4, 70)));
+    c.fillRect(L.dir > 0 ? x0 : x0 - len, y, len, 1);
+  }
+  c.globalAlpha = 1;
+}
+
+const focusCache = new Map();
+/** Brawl: manga focus lines closing in on the finisher (two flickering frames, drawn once and kept). */
+function focusLines(F) {
+  const key = `${Math.round(F.x)},${Math.round(F.y)},${Math.floor(now * 20) % 2}`;
+  let cv = focusCache.get(key);
+  if (!cv) {
+    cv = document.createElement('canvas');
+    cv.width = W;
+    cv.height = H;
+    const x = cv.getContext('2d');
+    x.fillStyle = C.cream;
+    for (let i = 0; i < 34; i++) {
+      const a = (i / 34) * TAU + rand(-0.06, 0.06);
+      const r0 = rand(125, 175);
+      for (let r = r0; r < 560; r++) {
+        const px = Math.round(F.x + Math.cos(a) * r);
+        const py = Math.round(F.y + Math.sin(a) * r * 0.75);
+        if (px < 0 || px >= W || py < 0 || py >= H) break;
+        x.fillRect(px, py, r > r0 + 70 ? 2 : 1, 1);
+      }
+    }
+    focusCache.set(key, cv);
+  }
+  c.globalAlpha = 0.55;
+  c.drawImage(cv, 0, 0);
+  c.globalAlpha = 1;
+}
+
+/** Brawl: the two strike zones, everything marching toward them, and whatever got knocked flying. */
+function drawBrawl(t) {
+  const B = S.tr.beat;
+  if (fx.lines && now < fx.lines.until) speedLines(fx.lines);
+  // each zone lights up as its next enemy hops in, and an approach ring closes on it, touching on the beat
+  for (const side of [-1, 1]) {
+    let next = null;
+    let landed = false;
+    for (const n of S.notes) {
+      if (n.side !== side) continue;
+      if (n.t <= t && t - n.t < 0.07) landed = true;
+      if (n.state === 'pending') {
+        next = n;
+        break;
+      }
+    }
+    const dt = next ? next.t - t : 9;
+    drawStrikeZone(c, BRAWL_X + side * REACH, FLOOR + 2, {
+      glow: clamp(1 - dt / B), approach: dt < B ? Math.max(0, dt / B) : -1, color: kindColor(next?.kind), flash: landed,
+    });
+  }
   const step = Math.floor(now * 6) % 2;
   for (let i = S.notes.length - 1; i >= 0; i--) {
     const n = S.notes[i];
-    if (n.state === 'hit' || n.state === 'holding') continue;
-    const flip = n.side < 0;
+    if (n.state === 'hit') continue;
+    const side = n.side;
+    const flip = side < 0;
+    const zx = BRAWL_X + side * REACH;
     if (n.state === 'pending') {
-      const x = BRAWL_X + n.side * (REACH + (n.t - t) * MARCH);
-      if (x < -30 || x > W + 30) continue;
-      if (n.hold) { // big ones trail a ribbon as long as you'll have to hold them
+      const x = BRAWL_X + side * (REACH + (n.t - t) * MARCH);
+      if (x < -40 || x > W + 40) continue;
+      if (n.hold) { // big ones trail a ribbon along the floor as long as you'll have to hold them
         const len = (n.end - n.t) * MARCH;
-        if (n.side > 0) drawRibbon(c, x + 8, x + 8 + len, FLOOR - 14, n.crown);
-        else drawRibbon(c, x - 8 - len, x - 8, FLOOR - 14, n.crown);
+        if (side > 0) drawRibbon(c, x + 6, x + 6 + len, FLOOR - 7, n.crown);
+        else drawRibbon(c, x - 6 - len, x - 6, FLOOR - 7, n.crown);
       }
-      drawEnemy(c, x, FLOOR + hopOf(n, t, 5), n.kind, { frame: step, flip });
+      // it hops in, touching down on every beat; on its last hop it squares up, gloves high
+      drawEnemy(c, x, FLOOR + hopOf(n, t, 6), n.kind, { frame: step, flip, pose: n.t - t < B * 0.55 ? 'ready' : 'walk' });
+    } else if (n.state === 'holding') { // what's left of its ribbon flows in, running out as the hold ends
+      const xe = BRAWL_X + side * (REACH + (n.end - t) * MARCH);
+      if (side > 0) drawRibbon(c, zx, Math.max(zx, xe), FLOOR - 7, n.crown, now * 45);
+      else drawRibbon(c, Math.min(zx, xe), zx, FLOOR - 7, n.crown, now * 45);
     } else if (n.state === 'missed') { // it barges straight past him
-      const x = BRAWL_X + n.side * (REACH - (t - n.deadAt) * MARCH - (n.deadAt - n.t) * MARCH);
-      if (x > -30 && x < W + 30) drawEnemy(c, x, FLOOR, n.kind, { frame: step, flip, alpha: 0.55 });
+      const x = BRAWL_X + side * (REACH - (t - n.t) * MARCH);
+      if (x > -40 && x < W + 40) drawEnemy(c, x, FLOOR, n.kind, { frame: step, flip, alpha: 0.55 });
     } else if (n.state === 'dropped') { // it wriggles free and runs for it
       const d = t - n.deadAt;
-      const x = BRAWL_X + n.side * (12 + d * MARCH * 1.6);
-      if (x > -30 && x < W + 30) drawEnemy(c, x, Math.min(FLOOR, FLOOR - 100 + 500 * d * d), n.kind, { frame: step, flip: !flip, alpha: 0.6 });
+      const x = zx + side * d * MARCH * 1.6;
+      if (x > -40 && x < W + 40) drawEnemy(c, x, FLOOR - Math.round(Math.abs(Math.sin(d * 18)) * 4), n.kind, { frame: step, flip: !flip, alpha: 0.6 });
     }
+  }
+  for (const k of fx.kos) { // knocked out: frozen and shaking through the hit-stop, then spinning away
+    const d = now - k.t0;
+    const frozen = d < k.stop;
+    const rot = frozen ? 0 : Math.floor((d - k.stop) * k.spin);
+    const shake = frozen ? (Math.floor(now * 60) % 2 ? 1 : -1) : 0;
+    drawEnemy(c, k.x + shake, k.y, k.kind, { pose: frozen ? 'hurt' : 'ko', rot, flip: k.flip, flash: d < 0.034 });
+  }
+}
+
+/** Which swoosh a move leaves, and which of its two frames, at progress k. */
+function smearFor(pose, k) {
+  const stopped = now - bron.poseT0 < bron.stop;
+  if (pose === 'upper' || pose === 'rise') { // the swoosh is the rising fist, after the contact frame
+    if (stopped) return null;
+    return k < 0.14 ? { name: pose, frame: 0 } : k < 0.3 ? { name: pose, frame: 1 } : null;
+  }
+  if (pose === 'pass') return stopped || k < 0.1 ? { name: pose, frame: 0 } : k < 0.24 ? { name: pose, frame: 1 } : null;
+  return stopped || k < 0.07 ? { name: pose, frame: 0 } : k < 0.2 ? { name: pose, frame: 1 } : null;
+}
+
+/** Brawl: LeBron in his fighting stance, the move he's throwing, and what it leaves in the air. */
+function drawBrawler(t, beat, frac, pulse, inGame, fa) {
+  const title = S.mode === 'title';
+  const B = (inGame ? S.tr : TRACKS[S.track]).beat;
+  const fever = S.fever && inGame;
+  let pose = bron.pose;
+  let k = 0;
+  if (pose !== 'idle') {
+    k = Math.max(0, now - bron.poseT0 - bron.stop) / bron.poseDur;
+    if (k >= 1) {
+      pose = bron.pose = 'idle';
+      k = 0;
+    }
+  }
+  const h = inGame ? S.holding : null;
+  let load = 0;
+  if (inGame) { // face whoever is next, unless he's mid-move; wind up as it closes in
+    const next = S.notes.find((n) => n.state === 'pending');
+    if (pose === 'idle' && !h && next) bron.dir = next.side;
+    if (next && next.side === bron.dir) load = clamp(1 - (next.t - t) / (B * 0.5));
+  }
+  const dir = title ? 1 : bron.dir;
+  if (pose === 'idle') {
+    if (h) pose = 'handle';
+    else if (title) { // shadow-boxing to the beat on the title screen
+      const kk = frac / 0.7;
+      if (kk < 1) {
+        pose = STRIKES[((Math.floor(beat) % 4) + 4) % 4];
+        k = kk;
+      } else pose = 'guard';
+    } else pose = 'guard';
+  }
+  const move = MOVE[pose];
+  const reach = move ? strikeReach(k) : 0;
+  let x = (title ? BRON_X : BRAWL_X) + (move ? dir * Math.round(move.lunge * reach) : 0); // he steps into it
+  let y = FLOOR;
+  if (pose === 'guard') y -= Math.round(Math.abs(Math.sin(Math.PI * beat)) * (fever ? 3 : 2)); // a boxer's bounce, every beat
+  const held = h ? heldAt(h, t) : null;
+  let push = 0;
+  if (pose === 'handle') {
+    push = clamp((held.y - held.top - FLOOR + 47) / 13); // the hand rides the top of the bounce
+    x += dir * 2;
+  }
+  let mood = 'fierce';
+  if (now < bron.moodUntil && bron.mood === 'sad') mood = 'sad';
+  else if (move && k < 0.45) mood = 'kiai';
+  else if (now < bron.moodUntil && bron.mood === 'hype') mood = 'hype';
+  else if (pose === 'shoot') mood = 'happy';
+
+  // after-images trail the bigger moves once the combo gets going; neon in disco fever
+  const tier = inGame ? brawlTier() : 0;
+  let ghosts = null;
+  if (move && k < 0.5 && (tier >= 1 || fever)) {
+    const cols = fever ? ['#ff78be', '#78ebe1'] : tier >= 2 ? [C.gold, C.pink] : [C.cream];
+    const up = pose === 'upper' || pose === 'rise';
+    ghosts = cols.map((color, i) => ({
+      dx: up ? 0 : -dir * Math.max(4 * (i + 1), Math.round(move.lunge * 0.6 * (i + 1))),
+      dy: up ? 6 * (i + 1) : 0,
+      color, alpha: (0.45 - i * 0.15) * (1 - k * 2),
+    }));
+  }
+  const sm = move ? smearFor(pose, k) : null;
+  const col = title ? C.cream : bron.col;
+  if (held) drawEnemy(c, held.x, held.y, h.kind, { pose: 'ko', flip: h.side < 0 });
+  if (sm && pose === 'spin') drawSmear(c, x, y, 'spinB', sm.frame, dir < 0, col);
+  drawBronFx(c, x, y, { pose, k, mood, blink: now < bron.blinkUntil, bounce: pulse, shades: fa > 0.5, dir, load, push }, ghosts);
+  if (sm) drawSmear(c, x, y, sm.name, sm.frame, dir < 0, col);
+  if (pose === 'pass' && k < 0.8) { // the chest pass: the ball smacks the brick and comes back to his hands
+    const u = k / 0.8;
+    drawBall(c, x + dir * Math.round(lerp(31, 13, u)), Math.round(lerp(FLOOR - 21, FLOOR - 37, u) - Math.sin(u * Math.PI) * 12), { face: 'none', spin: now * 24 });
+  }
+  for (const m of fx.impacts) {
+    const d = now - m.t0;
+    drawImpact(c, m.x, m.y, d < m.stop ? 0 : 1 + Math.floor((d - m.stop) / 0.045), m.big, m.color);
+  }
+  if (fx.dizzy && pose === 'bonk') { // little stars round his head
+    c.fillStyle = C.gold;
+    for (let i = 0; i < 3; i++) {
+      const a = now * 9 + i * 2.1;
+      const sx = Math.round(x - dir * 3 + Math.cos(a) * 17);
+      const sy = Math.round(FLOOR - 103 + Math.sin(a) * 4);
+      c.fillRect(sx - 1, sy, 3, 1);
+      c.fillRect(sx, sy - 1, 1, 3);
+    }
+  }
+  if (fx.focus && now < fx.focus.until) focusLines(fx.focus);
+  if (fx.flash && now - fx.flash.t0 < 0.05) {
+    c.globalAlpha = 0.3;
+    c.fillStyle = C.white;
+    c.fillRect(-4, -4, W + 8, H + 8);
+    c.globalAlpha = 1;
   }
 }
 
@@ -850,12 +1181,18 @@ function drawShots() {
   for (const s of fx.shots) {
     const at = shotPos(s);
     if (at.a <= 0) continue;
-    if (s.enemy) drawEnemy(c, at.x, at.y + 12, s.enemy, { ko: true, alpha: at.a });
-    else drawBall(c, at.x, at.y, { gold: s.gold, face: 'none', spin: Math.floor(at.el * 14), alpha: at.a });
-  }
-  for (const k of fx.kos) { // knocked clean out of the picture
-    const d = now - k.t0;
-    drawEnemy(c, k.x + k.vx * d, k.y + k.vy * d + 420 * d * d, k.kind, { ko: true, flip: k.flip, alpha: d < 0.6 ? 1 : 0.5 });
+    if (s.enemy) { // brawl: an enemy on its way through the hoop, tumbling (it holds still through a hit-stop first)
+      if (now - s.t0 < (s.hold ?? 0)) {
+        drawEnemy(c, s.x0, s.y0 + 16, s.enemy, { pose: 'hurt', flip: s.flip, flash: now - s.t0 < 0.034 });
+      } else {
+        const u = s.from ? clamp(at.el / 0.1) : 1; // scooped up from where it was before it flies
+        const ex = s.from ? lerp(s.from.x, at.x, u) : at.x;
+        const ey = s.from ? lerp(s.from.y, at.y, u) : at.y;
+        drawEnemy(c, ex, ey + 16, s.enemy, { pose: 'ko', rot: Math.floor(at.el * 10), flip: s.flip, alpha: at.a });
+      }
+    } else {
+      drawBall(c, at.x, at.y, { gold: s.gold, face: 'none', spin: Math.floor(at.el * 14), alpha: at.a });
+    }
   }
 }
 
@@ -888,6 +1225,21 @@ function drawParts() {
     } else if (p.kind === 'confetti') {
       if (Math.floor(p.life * 8 + p.x) % 2) c.fillRect(x, y, 3, 2);
       else c.fillRect(x + 1, y - 1, 2, 3);
+    } else if (p.kind === 'dust') { // a puff that spreads as it fades
+      const s = u < 0.35 ? 1 : u < 0.7 ? 2 : 3;
+      c.globalAlpha *= 0.75;
+      c.fillRect(x - s, y, s * 2 + 1, 1);
+      c.fillRect(x - s + 1, y - 1, s * 2 - 1, 1);
+    } else if (p.kind === 'chip') { // a chip off a brick, with its ink line
+      c.fillStyle = C.ink;
+      c.fillRect(x - 1, y - 1, 4, 4);
+      c.fillStyle = p.color;
+      c.fillRect(x, y, 2, 2);
+    } else if (p.kind === 'twinkle') { // a star blinking where something left the sky
+      const s = Math.floor(p.life * 22) % 2 ? 4 : 2;
+      c.fillRect(x - s, y, s * 2 + 1, 1);
+      c.fillRect(x, y - s, 1, s * 2 + 1);
+      c.fillRect(x - 1, y - 1, 3, 3);
     }
   }
   c.globalAlpha = 1;
@@ -940,7 +1292,7 @@ function titleShapes() {
   c.fillStyle = 'rgba(30,18,52,.35)';
   c.fillRect(0, 0, W, H);
   drawCrown(c, logoLayout().x0 / 2 + 6, 36);
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < ROWS; i++) {
     const y = ROW.y + i * ROW.gap;
     const on = i === S.row;
     panel(c, ROW.x, y + 2, ROW.w, ROW.h, 'rgba(20,12,36,.5)', 'rgba(20,12,36,.5)'); // drop shadow
@@ -977,12 +1329,13 @@ function drawWorld(t, beat, frac, pulse, inGame, fever, fa) {
   const echo = isEcho();
   const brawl = isBrawl();
   const tr = TRACKS[S.track];
-  drawSky(c, now, tr.theme, fa);
+  const map = mapFor(tr);
+  drawSky(c, now, map, fa);
   if (fa > 0.01) {
     drawDanceFloor(c, beat, fa);
     drawMirrorBall(c, MIRROR.x, MIRROR.y, now, fa);
   }
-  drawLights(c, beat, fever);
+  if (themeOf(map).lights !== false) drawLights(c, beat, fever);
 
   // echo mode: a pool of light on whoever's turn it is
   const e = inGame && echo ? echoAt(t) : null;
@@ -998,7 +1351,7 @@ function drawWorld(t, beat, frac, pulse, inGame, fever, fa) {
 
   if (inGame) {
     if (echo) drawEchoStrip(t);
-    else if (brawl) drawBrawl(t, pulse);
+    else if (brawl) drawBrawl(t);
     else {
       drawBand(c, 114, W + 10, LANE_Y, fever);
       const k0 = Math.ceil((t + (116 - TARGET_X) / SPEED) / tr.beat);
@@ -1013,52 +1366,34 @@ function drawWorld(t, beat, frac, pulse, inGame, fever, fa) {
     }
   }
 
-  // LeBron
-  let pose = bron.pose;
-  let k = 0;
-  if (pose !== 'idle') {
-    k = (now - bron.poseT0) / bron.poseDur;
-    if (k >= 1) {
-      pose = bron.pose = 'idle';
-      k = 0;
-    }
-  }
+  // LeBron (in a brawl, on the title screen too, he's the fighter in drawBrawler)
   const title = S.mode === 'title';
-  const dribbling = echo && S.mode !== 'results';
-  let dir = 1;
-  if (brawl && inGame) {
-    // face whoever is next, unless he's mid-swing
-    const next = S.notes.find((n) => n.state === 'pending');
-    if (pose === 'idle' && !S.holding && next) bron.dir = next.side;
-    dir = bron.dir;
-  }
-  if (pose === 'idle') {
-    if (S.holding && brawl) pose = 'lift';
-    else if (dribbling) pose = 'dribble';
-    else if (S.holding || (title && !brawl)) pose = 'hold';
-    else if (title && brawl) { // shadow-boxing on the title screen
-      pose = STRIKES[Math.floor(beat) % 3];
-      k = frac;
+  if (brawl && (inGame || title)) {
+    drawBrawler(t, beat, frac, pulse, inGame, fa);
+  } else {
+    let pose = bron.pose;
+    let k = 0;
+    if (pose !== 'idle') {
+      k = (now - bron.poseT0) / bron.poseDur;
+      if (k >= 1) {
+        pose = bron.pose = 'idle';
+        k = 0;
+      }
     }
-  }
-  let mood = now < bron.moodUntil ? bron.mood : fever ? 'hype' : 'calm';
-  if (S.mode === 'results') mood = 'SAB'.includes(S.result.grade.letter) ? 'happy' : S.result.grade.letter === 'D' ? 'sad' : 'calm';
-  // on the title screen he dribbles on the beat to show the idea
-  const drib = dribbling ? dribble(title ? frac * tr.beat : now - S.dribbleAt) : { drop: 0, push: 0 };
-  if (dribbling && (title || now >= S.ballBackAt)) {
-    drawBall(c, DRIB_X, Math.round(lerp(DRIB_Y, DRIB_FLOOR, drib.drop)), { face: drib.drop > 0.5 ? 'wow' : 'smile' });
-  }
-  const bx = bronX();
-  drawBron(c, bx, FLOOR, { bounce: pulse, pose, k, mood, blink: now < bron.blinkUntil, push: drib.push, shades: fa > 0.5, dir });
-  if (title && !echo && !brawl) drawBall(c, TARGET_X, LANE_Y + (Math.sin(now * 5) > 0 ? -1 : 0), {});
-  if (S.holding && brawl) { // the one he's holding overhead, and how long is left
-    const h = S.holding;
-    drawEnemy(c, bx, FLOOR - 104 + (Math.sin(now * 20) > 0 ? -1 : 0), h.kind, { flip: h.side < 0 });
-    const left = clamp((h.end - t) / (h.end - h.t));
-    c.fillStyle = C.ink;
-    c.fillRect(bx - 17, FLOOR - 152, 34, 5);
-    c.fillStyle = h.crown ? C.gold : C.pink;
-    c.fillRect(bx - 16, FLOOR - 151, Math.round(32 * left), 3);
+    const dribbling = echo && S.mode !== 'results';
+    if (pose === 'idle') {
+      if (dribbling) pose = 'dribble';
+      else if (S.holding || (title && !brawl)) pose = 'hold';
+    }
+    let mood = now < bron.moodUntil ? bron.mood : fever ? 'hype' : 'calm';
+    if (S.mode === 'results') mood = 'SAB'.includes(S.result.grade.letter) ? 'happy' : S.result.grade.letter === 'D' ? 'sad' : 'calm';
+    // on the title screen he dribbles on the beat to show the idea
+    const drib = dribbling ? dribble(title ? frac * tr.beat : now - S.dribbleAt) : { drop: 0, push: 0 };
+    if (dribbling && (title || now >= S.ballBackAt)) {
+      drawBall(c, DRIB_X, Math.round(lerp(DRIB_Y, DRIB_FLOOR, drib.drop)), { face: drib.drop > 0.5 ? 'wow' : 'smile' });
+    }
+    drawBron(c, bronX(), FLOOR, { bounce: pulse, pose, k, mood, blink: now < bron.blinkUntil, push: drib.push, shades: fa > 0.5, dir: 1 });
+    if (title && !echo && !brawl) drawBall(c, TARGET_X, LANE_Y + (Math.sin(now * 5) > 0 ? -1 : 0), {});
   }
 
   const netAge = now - S.net.t0;
@@ -1067,7 +1402,7 @@ function drawWorld(t, beat, frac, pulse, inGame, fever, fa) {
   drawRimFront(c, S.net.amp * Math.sin(netAge * 24) * Math.exp(-netAge * 5));
 
   drawParts();
-  drawPetals(c, now);
+  drawPetals(c, now, fa > 0.5 ? 'neon' : map);
 
   if (inGame) hudShapes(t);
   if (title) titleShapes();
@@ -1150,7 +1485,7 @@ function countInText(t) {
   if (t < bar) {
     if (t < 0.1 || t > bar - 0.1) return;
     label(g, 'get comfy ♪', x, y - 14, { size: 42, stroke: C.ink, sw: 9 });
-    label(g, isEcho() ? 'the cat plays a rhythm, then you dribble it back' : brawl ? 'tap SPACE as each brick steps into a ring' : 'tap SPACE when a ball lands in the ring', x, y + 36, { size: 20, stroke: C.ink, sw: 6 });
+    label(g, isEcho() ? 'the cat plays a rhythm, then you dribble it back' : brawl ? 'tap SPACE as each brick lands in a ring' : 'tap SPACE when a ball lands in the ring', x, y + 36, { size: 20, stroke: C.ink, sw: 6 });
     return;
   }
   const pos = (t - bar) / beat;
@@ -1173,9 +1508,10 @@ function titleText() {
 
   const tr = TRACKS[S.track];
   const rows = [
-    ['TRACK', tr.name, `${tr.genre} · ${tr.bpm} bpm`],
+    ['TRACK', tr.name, `${tr.genre} · ${tr.feel} bpm`],
     ['MODE', GAMES[S.game].name, GAMES[S.game].blurb],
     ['VIBE', VIBES[S.vibe].name, VIBES[S.vibe].blurb[S.game]],
+    ['MAP', S.map ? MAPS[S.map - 1].name : 'home court', S.map ? 'play this track here' : themeOf(tr.theme).name ?? 'wherever the track lives'],
   ];
   rows.forEach(([tag, name, blurb], i) => {
     const on = i === S.row;
@@ -1263,7 +1599,7 @@ function draw() {
 
   // camera: whole-pixel jolts only, so the art never smears
   const shaking = cam.shake > 0.05;
-  const jx = shaking ? Math.round(Math.sin(now * 80) * 3 * cam.shake) : 0;
+  const jx = (shaking ? Math.round(Math.sin(now * 80) * 3 * cam.shake) : 0) + (now < cam.pUntil ? cam.px : 0);
   const jy = (shaking ? Math.round(Math.cos(now * 67) * 2 * cam.shake) : 0) - (cam.kick > 0.5 ? 1 : 0);
 
   c.setTransform(1, 0, 0, 1, 0, 0);
@@ -1273,7 +1609,7 @@ function draw() {
     c.fillStyle = '#140e22';
     c.fillRect(0, 0, W, H);
   }
-  c.drawImage(backdrop(tr.theme), jx, jy);
+  c.drawImage(backdrop(mapFor(tr)), jx, jy);
   if (fa > 0.1) { // cross-fade to the neon night in a few steps
     c.globalAlpha = Math.min(1, Math.round(fa * 5) / 5);
     c.drawImage(backdrop('neon'), jx, jy);
@@ -1347,8 +1683,8 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (S.mode !== 'title') return;
-  if (e.code === 'ArrowUp') S.row = (S.row + 2) % 3;
-  else if (e.code === 'ArrowDown') S.row = (S.row + 1) % 3;
+  if (e.code === 'ArrowUp') S.row = (S.row + ROWS - 1) % ROWS;
+  else if (e.code === 'ArrowDown') S.row = (S.row + 1) % ROWS;
   else if (e.code === 'ArrowLeft') cycle(S.row, -1);
   else if (e.code === 'ArrowRight') cycle(S.row, 1);
   else if (e.code === 'BracketLeft') nudgeOffset(-5);
@@ -1371,7 +1707,7 @@ canvas.addEventListener('pointerdown', (e) => {
   const y = ((e.clientY - box.top) / box.height) * H;
   if (S.mode === 'title') {
     // tap a row to select it; its left half steps back, its right half steps forward
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < ROWS; i++) {
       const ry = ROW.y + i * ROW.gap;
       if (x >= ROW.x && x <= ROW.x + ROW.w && y >= ry && y <= ry + ROW.h) {
         S.row = i;

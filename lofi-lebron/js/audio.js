@@ -169,7 +169,7 @@ export class Band {
     this.stopSong();
     const ctx = this.ctx;
     const bus = ctx.createGain();
-    bus.gain.value = TRIM[track.kit] ?? 1;
+    bus.gain.value = track.trim ?? TRIM[track.kit] ?? 1;
     bus.connect(this.tone);
     const duck = ctx.createGain(); // keys + bass dip under every kick
     duck.connect(bus);
@@ -211,7 +211,7 @@ export class Band {
     const t = this.ctx.currentTime;
     this.tone.frequency.setTargetAtTime(on ? 16000 : this.track?.tone ?? 4600, t, on ? 0.1 : 0.25);
     if (this.fever) this.fever.gain.setTargetAtTime(on ? 1 : 0, t, 0.06);
-    if (this.bus) this.bus.gain.setTargetAtTime((TRIM[this.track.kit] ?? 1) * (on ? FEVER_LIFT : 1), t, 0.1);
+    if (this.bus) this.bus.gain.setTargetAtTime((this.track.trim ?? TRIM[this.track.kit] ?? 1) * (on ? FEVER_LIFT : 1), t, 0.1);
   }
 
   stopSong() {
@@ -258,7 +258,7 @@ export class Band {
     const kit = this.track.kit;
     switch (e.k) {
       case 'v': {
-        const p = PATCH[e.patch];
+        const p = this.patch(e.patch);
         const notes = e.notes ?? [e.m];
         notes.forEach((m, i) => this.voice(p, t + (e.strum ? i * 0.011 : 0), m, e.dur, e.vel ?? 1, dest, i));
         if (e.call) this.mew(t);
@@ -271,7 +271,15 @@ export class Band {
       case 'cow': return this.cow(t, dest);
       case 'tom': return this.tom(t, e.f, dest);
       case 'tick': return this.tick(t, e.hi);
+      // two raw building blocks for a track's own percussion: filtered noise, and a pitched slide
+      case 'noise': return this.burst(t, e.type ?? 'bandpass', e.f ?? 2000, e.q ?? 1, e.v ?? 0.2, e.len ?? 0.05, dest ?? this.bus);
+      case 'slide': return this.slide(t, e.wave ?? 'sine', e.f0, e.f1 ?? e.f0, e.sweep ?? 0.1, e.len ?? 0.2, e.v ?? 0.3, dest ?? this.bus);
     }
+  }
+
+  /** A patch by name: the track's own patches first, then the shared table. */
+  patch(name) {
+    return this.track?.patches?.[name] ?? PATCH[name] ?? PATCH.bell;
   }
 
   // ---- the synth voice -----------------------------------------------------
@@ -284,6 +292,7 @@ export class Band {
     const hold = Math.max(0.0001, peak * s);
     const end = Math.max(t + a + d, t + dur);
     const g = c.createGain();
+    g.gain.value = 0.0001; // start silent: a node's default gain of 1 can leak one full-level sample
     g.gain.setValueAtTime(0.0001, t);
     g.gain.linearRampToValueAtTime(peak, t + a);
     g.gain.exponentialRampToValueAtTime(hold, t + a + d);
@@ -378,6 +387,7 @@ export class Band {
     f.frequency.value = freq;
     f.Q.value = q;
     const g = c.createGain();
+    g.gain.value = 0.0001; // start silent: a node's default gain of 1 can leak one full-level sample
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(peak, t + 0.003);
     if (gate) {
@@ -409,7 +419,7 @@ export class Band {
   }
 
   kick(t, v = 1, kit = 'lofi', dest = null) {
-    const [f0, f1, sweep, dur, level, wave] = KICK[kit];
+    const [f0, f1, sweep, dur, level, wave] = this.track?.kitDef?.kick ?? KICK[kit] ?? KICK.lofi;
     this.slide(t, wave, f0, f1, sweep, dur, level * v, dest ?? this.bus);
     if (dest) return; // fever-layer kicks don't pump the band
     const d = this.duck.gain;
@@ -418,13 +428,13 @@ export class Band {
   }
 
   snare(t, v = 1, kit = 'lofi', dest = null) {
-    const [[type, freq, q, level, dur, gate], tone] = SNARE[kit];
+    const [[type, freq, q, level, dur, gate], tone] = this.track?.kitDef?.snare ?? SNARE[kit] ?? SNARE.lofi;
     this.burst(t, type, freq, q, level * v, dur, dest ?? this.bus, gate);
     if (tone) this.slide(t, 'triangle', tone[0], tone[1], 0.07, 0.09, tone[2] * v, dest ?? this.bus);
   }
 
   hat(t, v = 1, open = false, kit = 'lofi', dest = null) {
-    const [freq, level, closed, opened] = HAT[kit];
+    const [freq, level, closed, opened] = this.track?.kitDef?.hat ?? HAT[kit] ?? HAT.lofi;
     this.burst(t, 'highpass', freq, 0.5, level * v, open ? opened : closed, dest ?? this.bus);
   }
 
@@ -472,6 +482,7 @@ export class Band {
     f.frequency.setValueAtTime(f0, t);
     f.frequency.exponentialRampToValueAtTime(f1, t + dur);
     const g = c.createGain();
+    g.gain.value = 0.0001; // start silent: a node's default gain of 1 can leak one full-level sample
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(peak, t + dur * 0.7);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.08);
@@ -527,7 +538,7 @@ export class Band {
   /** The melody note you just played back in echo mode, in the track's own lead sound. */
   sfxNote(m) {
     if (!this.running) return;
-    this.voice(PATCH[this.track?.lead ?? 'bell'], this.ctx.currentTime, m, 0.25, 1, this.bus ?? this.sfx);
+    this.voice(this.patch(this.track?.lead ?? 'bell'), this.ctx.currentTime, m, 0.25, 1, this.bus ?? this.sfx);
   }
 
   sfxFeverOn() {
@@ -549,5 +560,24 @@ export class Band {
   sfxResult(letter) {
     const up = letter === 'S' || letter === 'A' || letter === 'B';
     this.chime(up ? [72, 76, 79, 84, 88] : [76, 72, 69, 67], 0.13, 0.09, 0.15);
+  }
+
+  /** Brawl: a strike landing, with a flavour for each move ('punch' | 'cross' | 'kick' | 'upper' | 'rise' | 'pass' | 'spin'). */
+  sfxSmack(move, q) {
+    if (!this.running) return;
+    const t = this.ctx.currentTime;
+    const big = move === 'rise';
+    this.slide(t, 'sine', big ? 260 : move === 'kick' ? 200 : 235, big ? 40 : 58, big ? 0.13 : 0.08, big ? 0.22 : 0.14, big ? 0.5 : 0.42, this.sfx);
+    this.burst(t, 'lowpass', move === 'kick' ? 1500 : 2600, 0.7, big ? 0.38 : 0.3, 0.07, this.sfx);
+    if (move === 'upper' || move === 'rise') this.slide(t + 0.02, 'square', 280, big ? 1500 : 1100, 0.12, 0.14, 0.035, this.sfx); // launched
+    else if (move === 'pass') this.slide(t, 'triangle', 430, 150, 0.09, 0.12, 0.14, this.sfx); // the ball's bwong
+    else if (move === 'spin') this.sweep(900, 3400, 0.1, 0.07);
+    else if (move === 'cross') this.burst(t + 0.012, 'bandpass', 1800, 1.2, 0.12, 0.04, this.sfx);
+    if (q === 'perfect') this.chime(big ? [91, 96, 103] : [91, 98], 0.04, 0.045);
+  }
+
+  /** Brawl: a knocked-out brick vanishing into the night sky. */
+  sfxTwinkle() {
+    this.chime([103, 108], 0.06, 0.028);
   }
 }
