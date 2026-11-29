@@ -115,13 +115,16 @@ export class LofiAudio {
 
   // ---- transport ---------------------------------------------------------
 
-  startSong(from = 0) {
+  startSong(from = 0, mode = 'flow', level = 3) {
     this.stopSong();
     const ctx = this.ctx;
     const bus = ctx.createGain();
     bus.connect(this.tone);
     const duck = ctx.createGain(); // keys + bass dip under every kick
     duck.connect(bus);
+    const disco = ctx.createGain(); // the extra band that only plays during disco fever
+    disco.gain.value = 0;
+    disco.connect(bus);
 
     const delay = ctx.createDelay(1.5);
     delay.delayTime.value = BEAT * 0.75;
@@ -137,14 +140,24 @@ export class LofiAudio {
 
     this.bus = bus;
     this.duck = duck;
+    this.disco = disco;
     this.delayIn = delay;
-    this.events = buildSongEvents();
+    this.events = buildSongEvents(mode, level);
     this.ei = 0;
     while (this.ei < this.events.length && this.events[this.ei].t < from) this.ei++;
     this.t0 = ctx.currentTime + 0.12 - from;
     this.lat = this.measureLatency();
     this.playing = true;
+    this.setFever(false);
     this.pump();
+  }
+
+  /** Disco fever: the dusty low-pass opens up and the extra band fades in. */
+  setFever(on) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.tone.frequency.setTargetAtTime(on ? 12000 : 4600, t, on ? 0.1 : 0.25);
+    if (this.disco) this.disco.gain.setTargetAtTime(on ? 1 : 0, t, 0.06);
   }
 
   stopSong() {
@@ -188,12 +201,15 @@ export class LofiAudio {
 
   play(e, t) {
     switch (e.k) {
-      case 'kick': return this.kick(t, e.vel);
+      case 'kick': return this.kick(t, e.vel, e.disco);
       case 'snare': return this.snare(t, e.vel);
       case 'hat': return this.hat(t, e.vel);
       case 'tick': return this.tick(t, e.hi);
       case 'keys': return this.keys(t, e.notes, e.dur, e.vel);
-      case 'bass': return this.bass(t, e.m, e.dur);
+      case 'bass': return this.bass(t, e.m, e.dur, e.disco);
+      case 'call': return this.call(t, e.m);
+      case 'ohat': return this.ohat(t);
+      case 'strings': return this.strings(t, e.notes, e.dur);
       case 'lead': return this.bell(t, e.m, e.dur, 0.19, this.bus, true);
     }
   }
@@ -208,7 +224,7 @@ export class LofiAudio {
     return n;
   }
 
-  kick(t, vel = 1) {
+  kick(t, vel = 1, disco = false) {
     const c = this.ctx;
     const o = c.createOscillator();
     const g = c.createGain();
@@ -218,9 +234,10 @@ export class LofiAudio {
     g.gain.exponentialRampToValueAtTime(0.72 * vel, t + 0.006);
     g.gain.exponentialRampToValueAtTime(0.0001, t + 0.32);
     o.connect(g);
-    g.connect(this.bus);
+    g.connect(disco ? this.disco : this.bus);
     o.start(t);
     o.stop(t + 0.35);
+    if (disco) return;
     const d = this.duck.gain;
     d.setTargetAtTime(0.55, t, 0.008);
     d.setTargetAtTime(1, t + 0.07, 0.09);
@@ -310,7 +327,7 @@ export class LofiAudio {
     g.connect(this.duck);
   }
 
-  bass(t, m, dur) {
+  bass(t, m, dur, disco = false) {
     const c = this.ctx;
     const f = c.createBiquadFilter();
     f.type = 'lowpass';
@@ -333,7 +350,64 @@ export class LofiAudio {
       o.stop(t + dur + 0.15);
     }
     f.connect(g);
-    g.connect(this.duck);
+    g.connect(disco ? this.disco : this.duck);
+  }
+
+  /** Open hi-hat, the off-beat "tsss" of the disco layer. */
+  ohat(t) {
+    const c = this.ctx;
+    const f = c.createBiquadFilter();
+    f.type = 'highpass';
+    f.frequency.value = 6500;
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.14, t + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+    this.noise(t, 0.22).connect(f);
+    f.connect(g);
+    g.connect(this.disco);
+  }
+
+  /** A bar of soft saw strings for the disco layer. */
+  strings(t, notes, dur) {
+    const c = this.ctx;
+    const f = c.createBiquadFilter();
+    f.type = 'lowpass';
+    f.frequency.value = 2600;
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.03, t + 0.22);
+    g.gain.setValueAtTime(0.03, t + dur - 0.1);
+    g.gain.linearRampToValueAtTime(0.0001, t + dur + 0.25);
+    notes.forEach((m, i) => {
+      const o = c.createOscillator();
+      o.type = 'sawtooth';
+      o.frequency.value = mtof(m);
+      o.detune.value = i % 2 ? 7 : -7;
+      this.wobAmt.connect(o.detune);
+      o.connect(f);
+      o.start(t);
+      o.stop(t + dur + 0.3);
+    });
+    f.connect(g);
+    g.connect(this.disco);
+  }
+
+  /** One note of the cat's call in echo mode: a bell with a little "mew" on top. */
+  call(t, m) {
+    this.bell(t, m, 0.3, 0.2, this.bus, true);
+    const c = this.ctx;
+    const o = c.createOscillator();
+    const g = c.createGain();
+    o.frequency.setValueAtTime(640, t);
+    o.frequency.exponentialRampToValueAtTime(1080, t + 0.06);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.07, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.11);
+    o.connect(g);
+    g.connect(this.sfx);
+    o.start(t);
+    o.stop(t + 0.13);
   }
 
   /** FM bell / kalimba. `echo` sends it into the tape delay. */
@@ -443,5 +517,68 @@ export class LofiAudio {
     const up = letter === 'S' || letter === 'A' || letter === 'B';
     const line = up ? [72, 76, 79, 84, 88] : [76, 72, 69, 67];
     line.forEach((m, i) => this.bell(t + i * 0.13, m, 0.5, 0.09, this.sfx));
+  }
+
+  /** A dribble: the ball slapping the court. */
+  sfxDribble() {
+    if (!this.running) return;
+    this.blip('sine', 170, 58, 0.09, 0.3);
+    const c = this.ctx;
+    const t = c.currentTime;
+    const f = c.createBiquadFilter();
+    f.type = 'bandpass';
+    f.frequency.value = 900;
+    f.Q.value = 0.8;
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.09, t + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
+    this.noise(t, 0.06).connect(f);
+    f.connect(g);
+    g.connect(this.sfx);
+  }
+
+  /** The melody note you just dribbled in echo mode. */
+  sfxNote(m) {
+    if (!this.running) return;
+    this.bell(this.ctx.currentTime, m, 0.3, 0.17, this.bus ?? this.sfx, Boolean(this.bus));
+  }
+
+  sweep(f0, f1, dur, peak) {
+    const c = this.ctx;
+    const t = c.currentTime;
+    const f = c.createBiquadFilter();
+    f.type = 'bandpass';
+    f.Q.value = 2;
+    f.frequency.setValueAtTime(f0, t);
+    f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + dur * 0.7);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.08);
+    this.noise(t, dur + 0.1).connect(f);
+    f.connect(g);
+    g.connect(this.sfx);
+  }
+
+  sfxFeverOn() {
+    if (!this.running) return;
+    this.sweep(400, 7000, 0.38, 0.16);
+    const t = this.ctx.currentTime + 0.12;
+    [84, 88, 91, 96, 100].forEach((m, i) => this.bell(t + i * 0.05, m, 0.25, 0.07, this.sfx));
+  }
+
+  sfxFeverOff() {
+    if (!this.running) return;
+    this.blip('sawtooth', 320, 52, 0.34, 0.09); // the record winding down
+    this.sweep(2400, 300, 0.22, 0.07);
+  }
+
+  sfxSlam() {
+    if (!this.running) return;
+    this.blip('sine', 130, 36, 0.4, 0.5);
+    this.sweep(1800, 240, 0.16, 0.2);
+    const t = this.ctx.currentTime;
+    [72, 79, 84].forEach((m) => this.bell(t, m, 0.5, 0.07, this.sfx));
   }
 }

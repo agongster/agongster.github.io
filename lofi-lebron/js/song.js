@@ -116,8 +116,47 @@ export function buildChart(level) {
   });
 }
 
-/** Every sound in the track as a time-sorted list of events for the synth. */
-export function buildSongEvents() {
+// ---- echo mode -------------------------------------------------------------
+// The cat plays a bar, you dribble the same rhythm back in the next bar.
+// Same tokens as SHEET. Phrase i is called in bar 2 + 2i and answered in the bar after.
+const ECHO = [
+  'E5:2 E5:2 G5:4',
+  'G5:4 E5:2 D5:2',
+  'C5:2 D5:1 D5:1 E5:2 G5:2',
+  'A5:2 G5:1 E5:1^2 -:2 D5:2',
+  'E5:3 E5:1 E5:1 G5:1^2 A5:2',
+  'D5:1 E5:1^2 G5:2 E5:4',
+  'C5:3 C5:1^2 E5:1 E5:1 G5:2',
+  'A5:1 A5:1 G5:2 E5:1 D5:1^2 C5:2',
+  'E5:4 D5:2 C5:2',
+  'A4:1 C5:1^2 E5:1 C5:1 E5:2 G5:2',
+  '-:1 A5:1 A5:2 G5:1 E5:1^2 D5:2',
+  'E5:1 E5:1^2 -:2 E5:1 G5:1^2 A5:2',
+  'C5:1 D5:1 E5:1 G5:1^2 A5:2 G5:2',
+  'A4:2 C5:2 E5:1 G5:1^2 C6:2*',
+];
+
+/**
+ * Phrases for echo mode plus the notes the player owes: each call note, one bar later.
+ * Nothing is a hold here; every note is one dribble.
+ */
+export function buildEcho(level) {
+  const phrases = ECHO.map((src, i) => {
+    const callBar = 2 + i * 2;
+    return { i, callBar, respBar: callBar + 1, calls: parseBar(callBar, src).filter((n) => n.level <= level) };
+  });
+  const notes = phrases.flatMap((p) =>
+    p.calls.map((c) => ({ t: c.t + BAR, callT: c.t, midi: c.midi, crown: c.crown, hold: false, end: c.t + BAR, phrase: p.i })),
+  );
+  return { phrases, notes };
+}
+
+/**
+ * Every sound in the track as a time-sorted list of events for the synth.
+ * mode 'flow' plays the melody; 'echo' plays only the cat's calls at the given level.
+ * Events marked `disco` belong to the extra layer that fades in during disco fever.
+ */
+export function buildSongEvents(mode = 'flow', level = 3) {
   const ev = [];
   const add = (t, k, o) => ev.push({ t, k, ...o });
   let prevSec = null;
@@ -171,12 +210,25 @@ export function buildSongEvents() {
       add(T(0), 'hat', { vel: 0.8 });
     } else {
       const turnaround = idx % 4 === 3;
-      for (const p of turnaround ? [0, 3, 4, 7] : [0, 3, 5]) add(T(p), 'kick', { vel: p === 0 ? 1 : 0.85 });
+      const kicks = turnaround ? [0, 3, 4, 7] : [0, 3, 5];
+      for (const p of kicks) add(T(p), 'kick', { vel: p === 0 ? 1 : 0.85 });
       for (const p of [2, 6]) add(T(p), 'snare', { vel: 1 });
       for (let p = 0; p < 8; p++) add(T(p), 'hat', { vel: p % 2 ? 0.45 : 0.9 });
+
+      // disco layer: four on the floor, open hats and octave bass on the off-beats, strings on top
+      for (const p of [2, 4, 6]) if (!kicks.includes(p)) add(T(p), 'kick', { vel: 0.8, disco: true });
+      for (const p of [1, 3, 5, 7]) {
+        add(T(p), 'ohat', {});
+        add(T(p), 'bass', { m: root + 12, dur: BEAT * 0.22, disco: true });
+      }
+      add(T(0), 'strings', { notes: notes.map((n) => n + 12), dur: BAR * 0.98 });
     }
   });
 
-  for (const n of MELODY) add(n.t, 'lead', { m: n.midi, dur: n.tEnd - n.t });
+  if (mode === 'echo') {
+    for (const p of buildEcho(level).phrases) for (const c of p.calls) add(c.t, 'call', { m: c.midi });
+  } else {
+    for (const n of MELODY) add(n.t, 'lead', { m: n.midi, dur: n.tEnd - n.t });
+  }
   return ev.sort((a, b) => a.t - b.t);
 }
