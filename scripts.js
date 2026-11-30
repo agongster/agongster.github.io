@@ -187,18 +187,32 @@ if (!prefersReducedMotion) {
 // Cards reveal their details on hover; clicking one pins it open and pulses
 document.querySelectorAll(".expand-card").forEach((card) => {
   card.addEventListener("click", (event) => {
-    if (event.target.closest("a")) return;
+    if (event.target.closest("a, video")) return;
     // event.detail is 2+ on the second click of a fast double-click; ignoring it
     // stops the two toggles from cancelling each other out and leaving the card
     // looking like the click "didn't work".
     if (event.detail > 1) return;
     card.classList.toggle("is-open");
+    // Closing a card stops its trailer, so it never plays on out of sight.
+    if (!card.classList.contains("is-open")) {
+      card.querySelectorAll("video").forEach((video) => video.pause());
+    }
     if (!prefersReducedMotion) {
       card.classList.remove("card-pulse");
       void card.offsetWidth; // restart the animation if clicked again quickly
       card.classList.add("card-pulse");
       card.addEventListener("animationend", () => card.classList.remove("card-pulse"), { once: true });
     }
+  });
+});
+
+// A card stays open while its trailer plays, even after the pointer leaves it
+document.querySelectorAll(".expand-card video").forEach((video) => {
+  video.addEventListener("play", () => {
+    video.closest(".expand-card").classList.add("is-open");
+    // The trailer has its own score: stop the site's music instead of playing both.
+    const music = document.getElementById("bg-music");
+    if (music && !music.paused) music.pause();
   });
 });
 
@@ -245,6 +259,9 @@ if (musicWidget) {
     musicWidget.setAttribute("aria-pressed", String(isPlaying));
     musicWidget.setAttribute("aria-label", isPlaying ? "Pause music" : "Play music");
   }
+
+  // Something else (a trailer starting) can pause the music: keep the cat in step.
+  audio.addEventListener("pause", () => setPlaying(false));
 
   function togglePlay() {
     hideDragHint();
