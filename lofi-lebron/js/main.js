@@ -9,29 +9,34 @@
 // no smoothing. Text is drawn over it at full resolution, in a 960x540 space.
 
 import {
-  W, H, FLOOR, RIM, C, clamp, lerp, label, panel, backdrop, themeOf,
+  W, H, FLOOR, RIM, C, FONT_TEXT, clamp, lerp, label, panel, backdrop, themeOf,
   drawSky, drawLights, drawBand, drawRing, drawFloorRing, drawCrown, drawBall, drawMiniBall, drawRibbon, drawNote,
-  drawRimBack, drawRimFront, drawBoombox, drawCat, drawPetals, drawVignette,
-  drawDanceFloor, drawMirrorBall, drawEnemy, drawPow, drawBron,
-  drawBronFx, drawStrikeZone, drawSmear, drawImpact, strikeReach, ENEMY_TOP,
+  drawRimBack, drawRimFront, drawPetals, drawVignette,
+  drawDanceFloor, drawMirrorBall, drawEnemy, drawPow,
+  drawStrikeZone, drawSmear, drawImpact, ENEMY_TOP,
 } from './art.js';
+import { drawBron, drawBronFx, strikeReach } from './bron.js';
+import * as looks from './looks.js';
+import { createLocker, danceStep } from './locker.js';
 import { buildChart, buildEcho } from './song.js';
 import { TRACKS } from './tracks/index.js';
 import { MAPS } from './maps/index.js';
 import { Band } from './audio.js';
 
 const TAU = Math.PI * 2;
+const SOFT = '#e6dcff'; // small print laid straight over the art: lavender, but light enough to read
 const AUTO = new URLSearchParams(location.search).has('auto'); // ?auto = watch a perfect run
 
+// in any text, {pet} becomes how the game refers to the picked sidekick ("the cat", "the goat"...)
 const GAMES = [
   { id: 'flow', name: 'flow', blurb: 'tap the melody as it rolls in', how: 'tap SPACE as each ball lands in the ring · hold it down for ribbons' },
-  { id: 'echo', name: 'echo', blurb: 'listen, then dribble it back', how: 'the cat plays a rhythm · on your turn, dribble it back with SPACE' },
+  { id: 'echo', name: 'echo', blurb: 'listen, then dribble it back', how: '{pet} plays a rhythm · on your turn, dribble it back with SPACE' },
   { id: 'brawl', name: 'brawl', blurb: 'fight the bricks on the beat', how: 'tap SPACE as each brick lands in a floor ring · hold SPACE to dribble the big ones' },
 ];
 
 // blurb: [in flow, in echo, in brawl]
 const VIBES = [
-  { id: 'chill', name: 'chill', blurb: ['on the beat', 'the cat\'s marks stay lit', 'on the beat'], level: 1, win: [0.075, 0.125, 0.175] },
+  { id: 'chill', name: 'chill', blurb: ['on the beat', '{pet}\'s marks stay lit', 'on the beat'], level: 1, win: [0.075, 0.125, 0.175] },
   { id: 'cozy', name: 'cozy', blurb: ['a little swing', 'the marks fade out', 'a few quick ones'], level: 2, win: [0.062, 0.108, 0.155] },
   { id: 'king', name: 'king', blurb: ['the whole melody', 'by ear only', 'the whole mob'], level: 3, win: [0.05, 0.092, 0.135] },
 ];
@@ -85,15 +90,19 @@ const BRAWL_X = 236; // brawl: he stands mid-court
 const REACH = 40; // and strikes this far to either side
 const MARCH = 125; // how fast enemies walk, px/s
 const MIRROR = { x: 118, y: 52 };
-// title screen: four selector rows and a start button (art pixels)
+// title screen: four selector rows, then the start button and the locker room's door side by side (art pixels)
 const ROWS = 4;
 const ROW = { x: 136, w: 248, y: 96, h: 19, gap: 21 };
-const START = { x: 180, y: 184, w: 160, h: 23 };
+const START = { x: 132, y: 184, w: 152, h: 23 };
+const DOOR = { x: 290, y: 184, w: 98, h: 23 };
 const TCX = 520; // centre of the title column, in text units
 
 const rand = (a, b) => a + Math.random() * (b - a);
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 const fmt = (n) => Math.round(n).toLocaleString('en-US');
+/** Text with the picked sidekick in it: "{pet} plays a rhythm" -> "the frog plays a rhythm". */
+const withPet = (s) => s.replaceAll('{pet}', looks.worn('pet').noun ?? 'the cat');
+const inBox = (x, y, b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
 
 const store = {
   get(k, d) {
@@ -129,7 +138,7 @@ const audio = new Band();
 audio.offset = clamp(Number(store.get('offset', 0)) || 0, -150, 300) / 1000;
 
 const S = {
-  mode: 'title', // title | play | pause | results
+  mode: 'title', // title | play | pause | results | locker
   row: 0, // which title row the arrow keys are on
   track: stored('track', TRACKS.length),
   game: stored('game', GAMES.length),
@@ -147,6 +156,7 @@ const S = {
   dribbleAt: -9, ballBackAt: 0, catHopAt: -9, phaseKey: '', phaseAt: 0,
   net: { t0: -9, amp: 0 },
   result: null, resultAt: 0,
+  cheer: null, // results screen: the victory dance he is looping { dance, t0, st }
 };
 S.tr = TRACKS[S.track];
 
@@ -168,7 +178,14 @@ const isBrawl = () => gameId() === 'brawl';
 /** The map to draw: the one picked on the title screen, or the track's own. */
 const mapFor = (tr) => (S.map ? MAPS[S.map - 1].id : tr.theme);
 const bestKey = () => `best.${TRACKS[S.track].id}.${gameId()}.${VIBES[S.vibe].id}`;
-const bronX = () => (isBrawl() && S.mode !== 'title' ? BRAWL_X : BRON_X);
+// in a brawl he fights mid-court; on the results screen he is back on his spot, clear of the score card
+const bronX = () => (isBrawl() && (S.mode === 'play' || S.mode === 'pause') ? BRAWL_X : BRON_X);
+
+/** The sidekick's voice goes with it: echo mode's calls use whatever is on the speaker. */
+function wearPet() {
+  audio.call = looks.worn('pet').call;
+}
+wearPet();
 
 // ---- effects ---------------------------------------------------------------
 
@@ -200,19 +217,50 @@ function burst(x, y, q) {
   fx.rings.push({ x, y, t0: now, color: JUDGE[q].color });
 }
 
-function chalkToss() {
+function chalkToss(x = bronX()) {
   for (let i = 0; i < 70; i++) {
     const side = i % 2 ? 1 : -1;
-    spawn('chalk', bronX() + side * rand(28, 43), FLOOR - rand(88, 102), {
+    spawn('chalk', x + side * rand(28, 43), FLOOR - rand(88, 102), {
       vx: side * rand(-15, 45) + rand(-15, 15), vy: -rand(30, 125), g: 115, drag: 1.6,
       max: rand(0.7, 1.3), size: pick([1, 1, 2]), delay: 0.16 + rand(0, 0.1),
     });
   }
 }
 
-function confetti() {
-  for (let i = 0; i < 46; i++) {
-    spawn('confetti', rand(0, W), rand(-15, 20), { vx: rand(-20, 20), vy: rand(30, 100), g: 60, max: rand(1, 1.8), color: pick(NEON), delay: rand(0, 0.25) });
+/** Confetti raining down across x0..x1 (the whole screen unless told otherwise). */
+function confetti(x0 = 0, x1 = W) {
+  const n = Math.round((46 * (x1 - x0)) / W);
+  for (let i = 0; i < n; i++) {
+    spawn('confetti', rand(x0, x1), rand(-15, 20), { vx: rand(-20, 20), vy: rand(30, 100), g: 60, max: rand(1, 1.8), color: pick(NEON), delay: rand(0, 0.25) });
+  }
+}
+
+/**
+ * Effects for a victory dance (the fx kinds in dances.js) with his feet at (x, y), and the locker room's
+ * extras: 'sparkle' (a few stars round the point (x, y): something just changed) and 'note' (one drifting up
+ * from (x, y)). area: [x0, x1], how wide confetti falls.
+ */
+function celebrate(kind, x, y = FLOOR, area = [0, W]) {
+  if (kind === 'chalk') chalkToss(x);
+  else if (kind === 'confetti') confetti(area[0], area[1]);
+  else if (kind === 'dust') {
+    dust(x - 12, y, 4);
+    dust(x + 12, y, 4);
+  } else if (kind === 'note') {
+    spawn('note', x, y, { vx: rand(-3, 12), vy: -rand(22, 32), max: 1.1, color: pick([C.pink, C.gold, C.teal]) });
+  } else if (kind === 'stars' || kind === 'hearts' || kind === 'sparkle') { // a small burst
+    const small = kind === 'sparkle';
+    const n = small ? 7 : 12;
+    const cy = small ? y : y - 62; // round his chest, or round the point given
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * TAU + rand(-0.25, 0.25);
+      const r = small ? rand(9, 15) : rand(26, 40);
+      const heart = kind === 'hearts';
+      spawn(heart ? 'heart' : 'star', x + Math.cos(a) * r, cy + Math.sin(a) * r * 0.8, {
+        vx: Math.cos(a) * rand(15, 35), vy: Math.sin(a) * rand(15, 35) - 25, g: 60, max: rand(0.45, 0.8),
+        size: heart ? 2 : pick([1, 2, 2]), color: heart ? pick([C.pink, C.rose]) : pick([C.gold, C.cream, C.gold]),
+      });
+    }
   }
 }
 
@@ -252,6 +300,7 @@ function setMood(mood, dur) {
 function startRun() {
   audio.init();
   audio.resume();
+  wearPet();
   const tr = TRACKS[S.track];
   const level = VIBES[S.vibe].level;
   const fresh = (n) => ({ ...n, state: 'pending', q: null, deadAt: 0, called: false });
@@ -276,7 +325,7 @@ function startRun() {
   Object.assign(S, {
     mode: 'play', tr, score: 0, shown: 0, combo: 0, maxCombo: 0, comboPop: 0,
     counts: { perfect: 0, great: 0, ok: 0, miss: 0 }, drops: 0, cleans: 0, errSum: 0, errN: 0, strike: 0,
-    holding: null, songT: null, silent: false, groove: 0, fever: false, result: null,
+    holding: null, songT: null, silent: false, groove: 0, fever: false, result: null, cheer: null,
     dribbleAt: -9, ballBackAt: 0, catHopAt: -9, phaseKey: '', phaseAt: now,
   });
   fx.shots.length = 0;
@@ -601,10 +650,11 @@ function updateGame(dt) {
     if (echo) {
       if (n.callT > t) break;
       if (!n.called) {
-        // the cat plays this note of its call
+        // the sidekick plays this note of its call
         n.called = true;
         S.catHopAt = now;
-        spawn('note', 18, 209, { vx: rand(-3, 12), vy: -rand(22, 32), max: 1.1, color: n.crown ? C.gold : C.pink });
+        const [px, py] = looks.worn('speaker').perch;
+        spawn('note', px - 9, py - 17, { vx: rand(-3, 12), vy: -rand(22, 32), max: 1.1, color: n.crown ? C.gold : C.pink });
       }
     }
     if (n.t - wo > t) {
@@ -663,10 +713,12 @@ function finish() {
   audio.setFever(false);
   audio.stopSong();
   audio.sfxResult(grade.letter);
-  if (grade.letter === 'S' || grade.letter === 'A') {
-    setPose('chalk', 1.1);
-    chalkToss();
-  }
+  // back on his spot (a brawl leaves him mid-court) and facing front
+  setPose('idle', 1);
+  bron.dir = 1;
+  bron.moodUntil = 0;
+  // a good grade: he loops the victory dance picked in the locker room for as long as the card is up
+  S.cheer = 'SAB'.includes(grade.letter) ? { dance: looks.worn('dance'), t0: now, st: { at: -1e-9 } } : null;
 }
 
 function pause() {
@@ -691,6 +743,7 @@ function toTitle() {
   audio.resume();
   S.mode = 'title';
   S.holding = null;
+  S.cheer = null;
   S.fever = false;
   S.groove = 0;
   S.combo = 0;
@@ -700,6 +753,37 @@ function toTitle() {
   fx.lines = fx.focus = fx.flash = fx.dizzy = null;
   fx.banner = null;
   bron.dir = 1;
+}
+
+// ---- the locker room (locker.js): dressing him, and picking his gear, sidekick and victory dance ----------
+
+const locker = createLocker({
+  audio,
+  now: () => now,
+  beatLen: () => TRACKS[S.track].beat,
+  mapId: () => mapFor(TRACKS[S.track]),
+  effect: (kind, x, y) => celebrate(kind, x, y, [0, 206]),
+  drawParts: () => drawParts(),
+  changed: wearPet,
+  close: () => closeLocker(),
+});
+
+/** From the title screen. Opening it is a tap or a key press, so sound can wake up for the sidekick's voice. */
+function openLocker() {
+  if (S.mode !== 'title') return;
+  audio.init();
+  audio.resume();
+  S.mode = 'locker';
+  fx.parts.length = 0;
+  locker.open();
+}
+
+function closeLocker() {
+  if (S.mode !== 'locker') return;
+  wearPet();
+  S.mode = 'title';
+  fx.parts.length = 0;
+  locker.release();
 }
 
 /** Change the value on a title row: 0 = track, 1 = mode, 2 = vibe, 3 = map. */
@@ -836,9 +920,10 @@ function updateFx(dt) {
   if (fx.slam && now - fx.slam.t0 > 0.7) fx.slam = null;
   if (fx.pow && now - fx.pow.t0 > 0.12) fx.pow = null;
 
-  // the boombox hums out a note now and then
-  if (S.mode !== 'pause' && Math.random() < dt * 1.2) {
-    spawn('note', rand(28, 52), 220, { vx: rand(-4, 7), vy: -rand(13, 24), max: 2, color: pick(NEON) });
+  // the speaker hums out a note now and then, just right of where the sidekick sits
+  if (S.mode !== 'pause' && !(S.mode === 'locker' && locker.quiet()) && Math.random() < dt * 1.2) {
+    const [px, py] = looks.worn('speaker').perch;
+    spawn('note', px + rand(1, 25), py - 6, { vx: rand(-4, 7), vy: -rand(13, 24), max: 2, color: pick(NEON) });
   }
   if (S.fever && S.mode === 'play' && Math.random() < dt * 14) {
     spawn('star', bronX() + rand(-37, 37), FLOOR - rand(10, 118), { vy: -17, max: 0.6, size: pick([1, 2]), color: pick(NEON) });
@@ -1306,11 +1391,13 @@ function titleShapes() {
   const up = Math.floor(now * 2.2) % 2; // the start button bobs between two frames
   panel(c, START.x, START.y + 3, START.w, START.h, 'rgba(20,12,36,.5)', 'rgba(20,12,36,.5)');
   panel(c, START.x, START.y - up, START.w, START.h, C.gold);
+  // the locker room's door, with its key on it
+  panel(c, DOOR.x, DOOR.y + 3, DOOR.w, DOOR.h, 'rgba(20,12,36,.5)', 'rgba(20,12,36,.5)');
+  panel(c, DOOR.x, DOOR.y, DOOR.w, DOOR.h, C.pink);
+  panel(c, DOOR.x + 6, DOOR.y + 5, 14, DOOR.h - 10, C.cream);
 }
 
 function resultShapes() {
-  c.fillStyle = 'rgba(26,16,46,.55)';
-  c.fillRect(0, 0, W, H);
   panel(c, 148, 31, 310, 216, 'rgba(20,12,36,.5)', 'rgba(20,12,36,.5)');
   panel(c, 148, 27, 310, 216, '#2c1d4a');
   c.fillStyle = '#5a4680';
@@ -1326,6 +1413,7 @@ function resultShapes() {
 }
 
 function drawWorld(t, beat, frac, pulse, inGame, fever, fa) {
+  if (S.mode === 'locker') return locker.drawWorld(c, beat, frac, pulse);
   const echo = isEcho();
   const brawl = isBrawl();
   const tr = TRACKS[S.track];
@@ -1345,9 +1433,18 @@ function drawWorld(t, beat, frac, pulse, inGame, fever, fa) {
     else c.fillRect(4, FLOOR + 4, 58, 4);
   }
 
-  drawBoombox(c, pulse > 0.55 ? 1 : 0);
+  const results = S.mode === 'results';
+  if (results) { // the court dims behind the score card; he, the speaker and the sidekick stay in the light
+    drawRimBack(c);
+    drawRimFront(c, 0);
+    drawPetals(c, now, map);
+    c.fillStyle = 'rgba(26,16,46,.55)';
+    c.fillRect(0, 0, W, H);
+  }
+  const speaker = looks.worn('speaker');
+  speaker.draw(c, { thump: pulse > 0.55 ? 1 : 0, t: now, beat, fever });
   const hop = clamp((now - S.catHopAt) / 0.22);
-  drawCat(c, now, hop < 1 ? Math.max(hop, 0.01) : 0);
+  looks.worn('pet').draw(c, speaker.perch[0], speaker.perch[1], { t: now, hop: hop < 1 ? Math.max(hop, 0.01) : 0, fever });
 
   if (inGame) {
     if (echo) drawEchoStrip(t);
@@ -1370,6 +1467,10 @@ function drawWorld(t, beat, frac, pulse, inGame, fever, fa) {
   const title = S.mode === 'title';
   if (brawl && (inGame || title)) {
     drawBrawler(t, beat, frac, pulse, inGame, fa);
+  } else if (S.mode === 'results' && S.cheer) { // a good grade: the victory dance, looping
+    const ch = S.cheer;
+    const f = danceStep(ch.dance, now - ch.t0, ch.st, (kind, fr) => celebrate(kind, BRON_X + (fr.dx ?? 0)));
+    drawBron(c, BRON_X + (f.dx ?? 0), FLOOR - (f.dy ?? 0), { ...f, blink: now < bron.blinkUntil, shades: fa > 0.5 });
   } else {
     let pose = bron.pose;
     let k = 0;
@@ -1396,17 +1497,19 @@ function drawWorld(t, beat, frac, pulse, inGame, fever, fa) {
     if (title && !echo && !brawl) drawBall(c, TARGET_X, LANE_Y + (Math.sin(now * 5) > 0 ? -1 : 0), {});
   }
 
-  const netAge = now - S.net.t0;
-  drawRimBack(c);
-  drawShots();
-  drawRimFront(c, S.net.amp * Math.sin(netAge * 24) * Math.exp(-netAge * 5));
+  if (!results) {
+    const netAge = now - S.net.t0;
+    drawRimBack(c);
+    drawShots();
+    drawRimFront(c, S.net.amp * Math.sin(netAge * 24) * Math.exp(-netAge * 5));
+  }
 
   drawParts();
-  drawPetals(c, now, fa > 0.5 ? 'neon' : map);
+  if (!results) drawPetals(c, now, fa > 0.5 ? 'neon' : map);
 
   if (inGame) hudShapes(t);
   if (title) titleShapes();
-  else if (S.mode === 'results') resultShapes();
+  else if (results) resultShapes();
   else if (S.mode === 'pause') {
     c.fillStyle = 'rgba(26,16,46,.62)';
     c.fillRect(0, 0, W, H);
@@ -1417,7 +1520,7 @@ function drawWorld(t, beat, frac, pulse, inGame, fever, fa) {
 
 function logoLayout() {
   g.save();
-  g.font = `700 84px "Pixelify Sans", "Fredoka", ui-rounded, system-ui, sans-serif`;
+  g.font = `900 84px ${FONT_TEXT}`;
   const wa = g.measureText('LoFi').width;
   const wb = g.measureText('LeBron').width;
   g.restore();
@@ -1457,7 +1560,7 @@ function hudText(t) {
   const blink = S.mode !== 'pause' || Math.floor(now * 2) % 2 === 0;
   if (blink) label(g, S.mode === 'pause' ? '❚❚ PAUSE' : '▶ PLAY', 26, 66, { size: 20, weight: 700, align: 'left', stroke: C.ink, sw: 5 });
   label(g, `${mmss(sec)} / ${mmss(S.tr.len)}`, 26, 91, { size: 16, align: 'left', stroke: C.ink, sw: 5 });
-  label(g, `♪ ${S.tr.name}`, 26, 114, { size: 15, align: 'left', fill: C.lav, stroke: C.ink, sw: 5 });
+  label(g, `♪ ${S.tr.name}`, 26, 114, { size: 15, align: 'left', fill: SOFT, stroke: C.ink, sw: 5 });
 
   label(g, fmt(S.shown), 934, 64, { size: 40, align: 'right', stroke: C.ink, sw: 8 });
   const judged = S.counts.perfect + S.counts.great + S.counts.ok + S.counts.miss;
@@ -1485,7 +1588,7 @@ function countInText(t) {
   if (t < bar) {
     if (t < 0.1 || t > bar - 0.1) return;
     label(g, 'get comfy ♪', x, y - 14, { size: 42, stroke: C.ink, sw: 9 });
-    label(g, isEcho() ? 'the cat plays a rhythm, then you dribble it back' : brawl ? 'tap SPACE as each brick lands in a ring' : 'tap SPACE when a ball lands in the ring', x, y + 36, { size: 20, stroke: C.ink, sw: 6 });
+    label(g, isEcho() ? withPet('{pet} plays a rhythm, then you dribble it back') : brawl ? 'tap SPACE as each brick lands in a ring' : 'tap SPACE when a ball lands in the ring', x, y + 36, { size: 20, stroke: C.ink, sw: 6 });
     return;
   }
   const pos = (t - bar) / beat;
@@ -1510,7 +1613,7 @@ function titleText() {
   const rows = [
     ['TRACK', tr.name, `${tr.genre} · ${tr.feel} bpm`],
     ['MODE', GAMES[S.game].name, GAMES[S.game].blurb],
-    ['VIBE', VIBES[S.vibe].name, VIBES[S.vibe].blurb[S.game]],
+    ['VIBE', VIBES[S.vibe].name, withPet(VIBES[S.vibe].blurb[S.game])],
     ['MAP', S.map ? MAPS[S.map - 1].name : 'home court', S.map ? 'play this track here' : themeOf(tr.theme).name ?? 'wherever the track lives'],
   ];
   rows.forEach(([tag, name, blurb], i) => {
@@ -1523,12 +1626,15 @@ function titleText() {
   });
 
   const up = (Math.floor(now * 2.2) % 2) * 2;
-  label(g, 'press SPACE to start', (START.x + START.w / 2) * 2, (START.y + START.h / 2) * 2 + 1 - up, { size: 24, weight: 700, fill: C.ink });
+  label(g, 'press SPACE to start', (START.x + START.w / 2) * 2, (START.y + START.h / 2) * 2 + 1 - up, { size: 24, weight: 700, fill: C.ink, maxW: (START.w - 14) * 2 });
+  const dy = (DOOR.y + DOOR.h / 2) * 2 + 1;
+  label(g, 'L', (DOOR.x + 13) * 2, dy, { size: 17, weight: 800, fill: C.ink });
+  label(g, 'locker room', (DOOR.x + 25) * 2, dy, { size: 20, weight: 700, align: 'left', fill: C.ink, maxW: (DOOR.w - 31) * 2 });
   const best = store.get(bestKey(), null);
-  label(g, best ? `your best here  ·  ${fmt(best.score)}  ·  rank ${best.letter}` : 'no runs on this setup yet', (START.x + START.w / 2) * 2, 432, { size: 15, weight: 500, fill: C.lav, stroke: C.ink, sw: 5 });
-  label(g, GAMES[S.game].how, 480, 462, { size: 17, stroke: C.ink, sw: 5 });
+  label(g, best ? `your best here  ·  ${fmt(best.score)}  ·  rank ${best.letter}` : 'no runs on this setup yet', TCX, 432, { size: 15, weight: 500, fill: SOFT, stroke: C.ink, sw: 5 });
+  label(g, withPet(GAMES[S.game].how), 480, 462, { size: 17, stroke: C.ink, sw: 5 });
   const off = Math.round(audio.offset * 1000);
-  label(g, `↑ ↓ pick a row   ·   ← → change it   ·   [ ] audio offset ${off > 0 ? '+' : ''}${off} ms   ·   esc pause`, 480, 490, { size: 15, weight: 500, fill: C.lav, stroke: C.ink, sw: 5 });
+  label(g, `↑ ↓ pick a row   ·   ← → change it   ·   [ ] audio offset ${off > 0 ? '+' : ''}${off} ms   ·   esc pause`, 480, 490, { size: 15, weight: 500, fill: SOFT, stroke: C.ink, sw: 5 });
   label(g, 'unofficial fan-made game · not affiliated with LeBron James, the NBA or any team', 480, 524, { size: 13, weight: 500, alpha: 0.75, stroke: C.ink, sw: 4 });
 }
 
@@ -1578,6 +1684,7 @@ function drawText(t, inGame) {
     countInText(t);
   }
   if (S.mode === 'title') titleText();
+  else if (S.mode === 'locker') locker.drawText(g);
   else if (S.mode === 'results') resultText();
   else if (S.mode === 'pause') {
     label(g, 'timeout ♪', 480, 232, { size: 62, stroke: C.ink, sw: 12 });
@@ -1620,6 +1727,7 @@ function draw() {
   c.setTransform(1, 0, 0, 1, 0, 0);
   c.globalAlpha = 1;
   drawVignette(c);
+  if (S.mode === 'locker') locker.drawShapes(c, g); // its panels sit over the vignette, flat and even
 
   g.setTransform(1, 0, 0, 1, 0, 0);
   g.globalAlpha = 1;
@@ -1639,6 +1747,8 @@ function frame(ms) {
     audio.pump();
     updateClock(real);
     updateGame(real);
+  } else if (S.mode === 'locker') {
+    locker.update();
   }
   updateFx(Math.min(real, 0.05));
   draw();
@@ -1662,6 +1772,7 @@ function onPress(ms) {
   else if (S.mode === 'play') tryPress(ms);
   else if (S.mode === 'pause') resume();
   else if (S.mode === 'results' && now - S.resultAt > 0.9) startRun();
+  else if (S.mode === 'locker') closeLocker();
 }
 
 function onRelease(ms) {
@@ -1674,6 +1785,10 @@ window.addEventListener('keydown', (e) => {
     if (e.repeat || spaceDown) return;
     spaceDown = true;
     onPress(e.timeStamp);
+    return;
+  }
+  if (S.mode === 'locker') {
+    if (locker.keydown(e)) e.preventDefault();
     return;
   }
   if (e.code === 'Escape' || e.code === 'KeyP') {
@@ -1689,11 +1804,13 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'ArrowRight') cycle(S.row, 1);
   else if (e.code === 'BracketLeft') nudgeOffset(-5);
   else if (e.code === 'BracketRight') nudgeOffset(5);
+  else if ((e.code === 'KeyL' || e.code === 'Tab') && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey) openLocker();
   else return;
   e.preventDefault();
 });
 
 window.addEventListener('keyup', (e) => {
+  if (S.mode === 'locker') locker.keyup(e);
   if (e.code !== 'Space' && e.code !== 'Enter') return;
   e.preventDefault();
   spaceDown = false;
@@ -1705,6 +1822,10 @@ canvas.addEventListener('pointerdown', (e) => {
   const box = canvas.getBoundingClientRect();
   const x = ((e.clientX - box.left) / box.width) * W; // art pixels
   const y = ((e.clientY - box.top) / box.height) * H;
+  if (S.mode === 'locker') {
+    locker.pointerdown(x, y);
+    return;
+  }
   if (S.mode === 'title') {
     // tap a row to select it; its left half steps back, its right half steps forward
     for (let i = 0; i < ROWS; i++) {
@@ -1715,6 +1836,8 @@ canvas.addEventListener('pointerdown', (e) => {
         return;
       }
     }
+    // the locker room: its door, or LeBron himself
+    if (inBox(x, y, DOOR) || (Math.abs(x - BRON_X) <= 26 && y >= FLOOR - 118 && y <= FLOOR + 2)) return openLocker();
   }
   const b = ui.pauseBtn;
   if (S.mode === 'play' && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return pause();
@@ -1723,29 +1846,42 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 window.addEventListener('pointerup', (e) => {
+  if (S.mode === 'locker') locker.pointerup();
   if (!pointerHeld) return;
   pointerHeld = false;
   onRelease(e.timeStamp);
 });
 window.addEventListener('pointercancel', () => {
+  if (S.mode === 'locker') locker.pointerup();
   if (!pointerHeld) return;
   pointerHeld = false;
   onRelease(performance.now());
 });
+canvas.addEventListener('wheel', (e) => { // the locker room's list scrolls with a wheel or a trackpad
+  if (S.mode !== 'locker') return;
+  e.preventDefault();
+  locker.wheel(e.deltaY);
+}, { passive: false });
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) pause();
+  locker.release();
 });
 window.addEventListener('blur', () => {
   spaceDown = false;
+  locker.release();
 });
 window.addEventListener('resize', resize);
 
 // ask for the web fonts up front so the canvas can use them as soon as they land
 if (document.fonts?.load) {
-  for (const f of ['700 20px "Pixelify Sans"', '500 20px "Fredoka"', '600 20px "Fredoka"', '700 20px "Fredoka"']) document.fonts.load(f).catch(() => {});
+  for (const f of ['700 20px "Nunito"', '800 20px "Nunito"', '900 20px "Nunito"']) document.fonts.load(f).catch(() => {});
 }
 
-window.__lofi = { S, fx, bron, cam, audio, TRACKS, VIBES, GAMES, startRun, finish, chalkToss, addGroove, cycle }; // handy in the console
+// handy in the console, and what the tests drive
+window.__lofi = {
+  S, fx, bron, cam, audio, looks, TRACKS, VIBES, GAMES, startRun, finish, chalkToss, addGroove, cycle,
+  openLocker, closeLocker, locker: locker.LK, lockerSelect: locker.selectCat, lockerStep: locker.stepOption,
+};
 resize();
 requestAnimationFrame(frame);

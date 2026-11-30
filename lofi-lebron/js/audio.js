@@ -9,6 +9,13 @@ const LOOKAHEAD = 0.35; // seconds of music scheduled ahead of the clock
 // wave, n voices spread over ±det cents, lp [from Hz, to Hz, Q], env [attack, decay, sustain, release],
 // gain per voice, vib [Hz, cents], fm [ratio, index, decay] for bells, echo = send into the tape delay,
 // bus: 'duck' dips under the kick, duty: a pulse wave of that duty cycle instead of `wave`
+// Optional extras for building other instruments:
+//   hp [Hz, Q]                      a high-pass, to thin a sound out (banjo, muted trumpet, hi-strings)
+//   drive 0..1                      soft clipping before the filters (overdriven guitar, gritty organ, fuzz bass)
+//   bend [cents, seconds]           the note starts that many cents off and slides onto pitch (brass scoop, 808 fall, pluck snap)
+//   parts [[ratio, level, wave?]]   extra oscillators at multiples of the pitch (organ drawbars, octaves, piano partials)
+//   chiff [level, Hz, seconds]      a puff of band-passed noise on the attack (hammer, pick, breath, bow)
+//   trem [Hz, depth 0..1]           tremolo (vibraphone, mandolin, surf guitar)
 const PATCH = {
   rhodes: { wave: 'triangle', lp: [1500, 700, 0.6], env: [0.02, 0.5, 0.45, 0.35], gain: 0.085, bus: 'duck', wob: true },
   round: { wave: 'triangle', lp: [420, 420, 0.5], env: [0.012, 0.25, 0.6, 0.12], gain: 0.34, bus: 'duck' },
@@ -284,6 +291,19 @@ export class Band {
 
   // ---- the synth voice -----------------------------------------------------
 
+  /** A soft-clipping curve for a patch's `drive`, made once per amount. */
+  driveCurve(amount) {
+    this.curves ??= new Map();
+    let curve = this.curves.get(amount);
+    if (!curve) {
+      const k = 1 + amount * 12;
+      curve = new Float32Array(1025);
+      for (let i = 0; i < 1025; i++) curve[i] = Math.tanh(k * (i / 512 - 1)) / Math.tanh(k);
+      this.curves.set(amount, curve);
+    }
+    return curve;
+  }
+
   voice(p, t, m, dur, vel = 1, dest = null, i = 0) {
     const c = this.ctx;
     const f0 = mtof(m);
@@ -308,6 +328,20 @@ export class Band {
       f.frequency.exponentialRampToValueAtTime(p.lp[1], t + Math.max(0.05, Math.min(dur, 1.2)));
       f.connect(g);
       into = f;
+    }
+    if (p.hp) {
+      const h = c.createBiquadFilter();
+      h.type = 'highpass';
+      h.frequency.value = p.hp[0];
+      h.Q.value = p.hp[1] ?? 0.7;
+      h.connect(into);
+      into = h;
+    }
+    if (p.drive) {
+      const ws = c.createWaveShaper();
+      ws.curve = this.driveCurve(p.drive);
+      ws.connect(into);
+      into = ws;
     }
     const stop = end + r + 0.05;
     let vib = null;
@@ -338,7 +372,12 @@ export class Band {
       if (p.duty) o.setPeriodicWave(this.pulse(p.duty));
       else o.type = p.wave;
       o.frequency.value = f0;
-      o.detune.value = n > 1 ? (k / (n - 1) - 0.5) * 2 * p.det : i % 2 ? 4 : -4;
+      const cents = n > 1 ? (k / (n - 1) - 0.5) * 2 * p.det : i % 2 ? 4 : -4;
+      o.detune.value = cents;
+      if (p.bend) {
+        o.detune.setValueAtTime(cents + p.bend[0], t);
+        o.detune.linearRampToValueAtTime(cents, t + p.bend[1]);
+      }
       if (p.wob) this.wobAmt.connect(o.detune);
       if (vib) vib.connect(o.detune);
       if (fm) fm.connect(o.frequency);
@@ -346,7 +385,36 @@ export class Band {
       o.start(t);
       o.stop(stop);
     }
-    g.connect(dest ?? (p.bus === 'duck' ? this.duck : this.bus) ?? this.sfx);
+    for (const [ratio, level, wave] of p.parts ?? []) {
+      const o = c.createOscillator();
+      o.type = wave ?? 'sine';
+      o.frequency.value = f0 * ratio;
+      if (vib) vib.connect(o.detune);
+      const pg = c.createGain();
+      pg.gain.value = level;
+      o.connect(pg);
+      pg.connect(into);
+      o.start(t);
+      o.stop(stop);
+    }
+    const out = dest ?? (p.bus === 'duck' ? this.duck : this.bus) ?? this.sfx;
+    if (p.trem) {
+      const tr = c.createGain();
+      tr.gain.value = 1 - p.trem[1] / 2;
+      const lfo = c.createOscillator();
+      lfo.frequency.value = p.trem[0];
+      const depth = c.createGain();
+      depth.gain.value = p.trem[1] / 2;
+      lfo.connect(depth);
+      depth.connect(tr.gain);
+      lfo.start(t);
+      lfo.stop(stop);
+      g.connect(tr);
+      tr.connect(out);
+    } else {
+      g.connect(out);
+    }
+    if (p.chiff) this.burst(t, 'bandpass', p.chiff[1], 1.2, p.chiff[0] * vel, p.chiff[2], out);
     if (p.echo && this.delayIn && this.bus) {
       const send = c.createGain();
       send.gain.value = p.echo;
@@ -457,7 +525,9 @@ export class Band {
 
   /** The cat's little "mew" on top of each note it calls in echo mode. */
   mew(t) {
-    this.slide(t, 'sine', 640, 1080, 0.06, 0.11, 0.07, this.sfx);
+    // this.call: the sidekick's own voice (gear/pets.js), { wave, f0, f1, sweep, len, v }
+    const k = this.call ?? {};
+    this.slide(t, k.wave ?? 'sine', k.f0 ?? 640, k.f1 ?? 1080, k.sweep ?? 0.06, k.len ?? 0.11, Math.min(k.v ?? 0.07, 0.12), this.sfx);
   }
 
   // ---- game sounds -------------------------------------------------------

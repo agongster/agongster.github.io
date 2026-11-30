@@ -11,8 +11,9 @@ export const H = 270;
 export const FLOOR = 246; // the row feet stand on
 export const RIM = { x: 403, y: 102 };
 
-export const FONT_BIG = '"Pixelify Sans", "Fredoka", ui-rounded, system-ui, sans-serif'; // big display words only
-export const FONT_TEXT = '"Fredoka", ui-rounded, "Arial Rounded MT Bold", "Hiragino Maru Gothic ProN", system-ui, sans-serif';
+// One face for everything: Nunito, a rounded sans with open, unambiguous letters and digits.
+export const FONT_TEXT = '"Nunito", ui-rounded, "Arial Rounded MT Bold", "Hiragino Maru Gothic ProN", system-ui, sans-serif';
+export const FONT_BIG = FONT_TEXT;
 
 export const C = {
   ink: '#2a1838',
@@ -36,11 +37,11 @@ export const C = {
   rim: '#ff8f6b',
   white: '#ffffff',
 };
-const INK = C.ink;
+export const INK = C.ink;
 
 export const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
 export const lerp = (a, b, u) => a + (b - a) * u;
-const mix = (p, q, u) => [lerp(p[0], q[0], u), lerp(p[1], q[1], u)];
+export const mix = (p, q, u) => [lerp(p[0], q[0], u), lerp(p[1], q[1], u)];
 
 /** Small seeded PRNG so the skyline and stars are the same on every visit. */
 export function rng(seed) {
@@ -53,23 +54,33 @@ export function rng(seed) {
 }
 
 /**
- * Text is the one thing drawn at full screen resolution. Small text uses a
- * clean rounded face so it stays readable; only big display words are pixelated.
+ * Text is the one thing drawn at full screen resolution, so it is always crisp.
+ * Readability rules live here: nothing is set smaller than 15 units or lighter than bold, small text
+ * gets a little letter-spacing, and an outline never grows fat enough to fill in the letters.
+ * o: { size, weight, align, fill, stroke, sw, alpha, font, maxW } — maxW shrinks the text until it fits that width.
  */
 export function label(g, str, x, y, o = {}) {
-  const size = o.size ?? 16;
-  const big = o.big ?? size >= 40;
-  // the pixel face has fi/fl/ff ligatures that read badly; a zero-width non-joiner keeps the letters apart
-  if (big) str = String(str).replace(/f(?=[fijlt])/g, 'f‌');
+  let size = Math.max(o.size ?? 16, 15);
+  const big = size >= 40;
+  const weight = big ? 900 : (o.weight ?? 600) >= 700 ? 800 : 700;
+  const font = o.font ?? FONT_TEXT;
+  str = String(str);
   g.save();
-  g.font = `${o.weight ?? (big ? 700 : 600)} ${size}px ${o.font ?? (big ? FONT_BIG : FONT_TEXT)}`;
+  g.font = `${weight} ${size}px ${font}`;
+  if ('letterSpacing' in g) g.letterSpacing = size < 26 ? '0.5px' : '0px';
+  if (o.maxW) {
+    const w = g.measureText(str).width;
+    if (w > o.maxW) {
+      size = Math.max(12, Math.floor((size * o.maxW) / w));
+      g.font = `${weight} ${size}px ${font}`;
+    }
+  }
   g.textAlign = o.align ?? 'center';
   g.textBaseline = 'middle';
   if (o.alpha != null) g.globalAlpha *= o.alpha;
   if (o.stroke) {
-    g.lineJoin = big ? 'miter' : 'round';
-    g.miterLimit = 2.5;
-    g.lineWidth = o.sw ?? 6;
+    g.lineJoin = 'round';
+    g.lineWidth = Math.min(o.sw ?? 6, Math.max(4, size * 0.3));
     g.strokeStyle = o.stroke;
     g.strokeText(str, x, y);
   }
@@ -82,7 +93,7 @@ export function label(g, str, x, y, o = {}) {
 
 const u32 = new Map();
 /** '#rrggbb' -> the 32-bit value that sits in an ImageData buffer. */
-function K(hex) {
+export function K(hex) {
   let v = u32.get(hex);
   if (v === undefined) {
     const n = parseInt(hex.slice(1), 16);
@@ -93,7 +104,7 @@ function K(hex) {
 }
 
 /** A small pixel buffer with an origin, so sprites can be drawn in their own coordinates. */
-class Pix {
+export class Pix {
   constructor(w, h, ox = 0, oy = 0) {
     this.w = w;
     this.h = h;
@@ -244,7 +255,7 @@ class Pix {
 }
 
 /** Draw a sprite once and keep it: { cv, ox, oy }. */
-function sprite(w, h, ox, oy, draw, ink = INK) {
+export function sprite(w, h, ox, oy, draw, ink = INK) {
   const p = new Pix(w, h, ox, oy);
   draw(p);
   if (ink) p.outline(ink);
@@ -252,13 +263,13 @@ function sprite(w, h, ox, oy, draw, ink = INK) {
 }
 
 const memo = new Map();
-function cached(key, make) {
+export function cached(key, make) {
   let s = memo.get(key);
   if (!s) memo.set(key, (s = make()));
   return s;
 }
 
-function blit(c, s, x, y, flip = false) {
+export function blit(c, s, x, y, flip = false) {
   x = Math.round(x);
   y = Math.round(y);
   if (flip) {
@@ -695,7 +706,7 @@ export function drawFloorRing(c, x, y, lit, fever) {
 
 const CROWN_S = ['o...o...o', 'y..yyy..y', 'yy.yyy.yy', 'yyyyyyyyy', 'yyyyryyyy', 'ddddddddd'];
 
-function crownShape(p, cx, bottom) {
+export function crownShape(p, cx, bottom) {
   // three spikes on a band, 19 wide
   for (let y = -12; y <= -5; y++) {
     const hw = Math.floor((y + 12) * 0.5);
@@ -720,17 +731,32 @@ export function drawCrown(c, x, y, small = false) {
   blit(c, s, x, y);
 }
 
+const CLASSIC_BALL = { id: 'classic', base: C.ball, dark: C.ballShade, seam: '#8a3d2c', shine: '#ffc08a' };
+let ballSkin = CLASSIC_BALL;
+
+/**
+ * Pick the ball everything is played with (see gear/balls.js): { id, base, dark, seam, shine, ink?, paint?, seams? }.
+ * ink: the colour of its little face, for balls too dark for the usual ink.
+ * paint(p, spin) may recolour the ball before its seams go on: p is a Pix with the ball's centre at (0, 0) and
+ * a radius of 11.5; spin is 0..3, the quarter-eighth turn of a ball in flight. seams: false leaves the seams off.
+ * Crown notes stay gold whatever the skin.
+ */
+export function setBallSkin(def) {
+  ballSkin = def ? { ...CLASSIC_BALL, ...def } : CLASSIC_BALL;
+}
+
 function ballSprite(gold, face, spin) {
-  return cached(`ball${+gold}${face}${spin}`, () => sprite(27, 27, 13, 13, (p) => {
-    const base = gold ? C.gold : C.ball;
-    const dark = gold ? C.goldDeep : C.ballShade;
-    const seam = gold ? '#a86a1c' : '#8a3d2c';
+  const skin = gold ? { id: 'gold', base: C.gold, dark: C.goldDeep, seam: '#a86a1c', shine: '#fff6cf' } : ballSkin;
+  return cached(`ball.${skin.id}.${face}${spin}`, () => sprite(27, 27, 13, 13, (p) => {
+    const { base, dark, seam } = skin;
+    const fi = skin.ink ?? INK; // the face: dark balls give a light one
     p.ell(0.5, 0.5, 11.5, 11.5, base);
     for (let y = -11; y <= 11; y++) { // a crescent of shade, bottom right
       for (let x = -11; x <= 11; x++) if (p.is(x, y, base) && Math.hypot(x + 2.5, y + 2.5) > 11.5) p.set(x, y, dark);
     }
+    if (skin.paint) skin.paint(p, spin);
     const mark = (x, y) => {
-      if (p.get(x, y)) p.set(x, y, seam);
+      if (skin.seams !== false && p.get(x, y)) p.set(x, y, seam);
     };
     if (face === 'none') { // in flight: the seams turn 45 degrees a frame (the pattern repeats every half turn)
       const a = (spin * Math.PI) / 4;
@@ -761,24 +787,24 @@ function ballSprite(gold, face, spin) {
         mark(8 + bend, y);
       }
     }
-    p.rect(-6, -9, 3, 1, gold ? '#fff6cf' : '#ffc08a'); // shine
-    p.rect(-8, -7, 2, 2, gold ? '#fff6cf' : '#ffc08a');
+    p.rect(-6, -9, 3, 1, skin.shine); // shine
+    p.rect(-8, -7, 2, 2, skin.shine);
     if (face === 'sad') {
-      p.rect(-5, -2, 3, 1, INK);
-      p.rect(3, -2, 3, 1, INK);
-      p.rect(-2, 4, 5, 1, INK);
-      p.set(-3, 5, INK);
-      p.set(3, 5, INK);
+      p.rect(-5, -2, 3, 1, fi);
+      p.rect(3, -2, 3, 1, fi);
+      p.rect(-2, 4, 5, 1, fi);
+      p.set(-3, 5, fi);
+      p.set(3, 5, fi);
     } else if (face !== 'none') {
-      p.rect(-4, -3, 2, 3, INK);
-      p.rect(3, -3, 2, 3, INK);
-      p.set(-4, -3, C.white);
-      p.set(3, -3, C.white);
-      if (face === 'wow') p.rect(-1, 3, 3, 3, INK);
+      p.rect(-4, -3, 2, 3, fi);
+      p.rect(3, -3, 2, 3, fi);
+      p.set(-4, -3, (skin.ink ? base : C.white));
+      p.set(3, -3, (skin.ink ? base : C.white));
+      if (face === 'wow') p.rect(-1, 3, 3, 3, fi);
       else {
-        p.rect(-2, 4, 5, 1, INK);
-        p.set(-3, 3, INK);
-        p.set(3, 3, INK);
+        p.rect(-2, 4, 5, 1, fi);
+        p.set(-3, 3, fi);
+        p.set(3, 3, fi);
       }
       p.rect(-7, 1, 2, 1, C.rose);
       p.rect(6, 1, 2, 1, C.rose);
@@ -798,10 +824,11 @@ export function drawBall(c, x, y, o = {}) {
 }
 
 export function drawMiniBall(c, x, y) {
-  blit(c, cached('mini', () => sprite(9, 9, 4, 4, (p) => {
-    p.ell(0.5, 0.5, 3.5, 3.5, C.ball);
-    p.rect(1, 1, 2, 2, C.ballShade);
-    p.set(-1, -2, '#ffc08a');
+  const skin = ballSkin;
+  blit(c, cached(`mini.${skin.id}`, () => sprite(9, 9, 4, 4, (p) => {
+    p.ell(0.5, 0.5, 3.5, 3.5, skin.base);
+    p.rect(1, 1, 2, 2, skin.dark);
+    p.set(-1, -2, skin.shine);
   })), x, y);
 }
 
@@ -949,8 +976,8 @@ export function drawBoombox(c, thump) {
 
 const EAR = ['.#.', '###', '###'];
 
-/** hop (0..1) lifts the cat off the boombox with its eyes open: it does this for every beat it calls. */
-export function drawCat(c, t, hop = 0) {
+/** hop (0..1) lifts the cat off the boombox with its eyes open: it does this for every beat it calls. (x, y) is where it lies. */
+export function drawCat(c, t, hop = 0, x = 27, y = 227) {
   const awake = hop > 0;
   const tail = Math.sin(t * 1.5) > 0 ? 1 : 0;
   blit(c, cached(`cat${+awake}${tail}`, () => sprite(44, 30, 20, 26, (p) => {
@@ -974,7 +1001,7 @@ export function drawCat(c, t, hop = 0) {
     }
     p.rect(-14, -9, 2, 1, C.pink);
     p.rect(-4, -9, 2, 1, C.pink);
-  })), 27, 227 - Math.round(Math.sin(clamp(hop) * Math.PI) * 5));
+  })), x, y - Math.round(Math.sin(clamp(hop) * Math.PI) * 5));
 }
 
 const PETALS = (() => {
@@ -1435,434 +1462,4 @@ function impactSprite(frame, big, col) {
 export function drawImpact(c, x, y, frame, big = false, color = C.gold) {
   if (frame < 0 || frame > 3) return;
   blit(c, impactSprite(frame, !!big, color), x, y);
-}
-
-// ---- chibi LeBron --------------------------------------------------------------------------------------
-
-const EYE = ['..#####..', '.#######.', '#########', '#ww######', '#www#####', '#ww######', '#########', '####bb###', '###bbbbw#', '##bbbbbb#', '.#bbbbb#.', '..#####..'];
-const EYE_HYPE = ['..#####..', '.###w###.', '###www###', '##wwwww##', '###www###', '####w####', '#########', '####bb###', '###bbbbw#', '##bbbbbb#', '.#bbbbb#.', '..#####..'];
-const EYE_HAPPY = ['..#####..', '.##...##.', '##.....##', '#.......#'];
-const EYE_SAD = ['##.....', '.###...', '...###.', '.###...', '##.....'];
-const MOUTH_CALM = ['#..##..#', '.##..##.'];
-const MOUTH_OPEN = ['##########', '#rrrrrrrr#', '.#rrrrrr#.', '.#rrttrr#.', '..#tttt#..', '...####...'];
-const MOUTH_SAD = ['.####.', '#....#'];
-const MOUTH_SMIRK = ['.......#', '#.....#.', '.#####..'];
-const SHOE = ['..wwwww.....', '.wwwwwwww...', 'wwwwwwwwwww.', 'wwwwwwwwwwww', 'pppppppppppp'];
-const DROP = ['..b..', '.bbb.', 'bbbbb', 'bwbbb', 'bbbbb', '.bbb.'];
-const DIGITS = { 2: ['###', '..#', '###', '#..', '###'], 3: ['###', '..#', '###', '..#', '###'] };
-const EYE_PAL = { '#': '#2a1832', w: C.white, b: '#8f5836' };
-const MOUTH_PAL = { '#': INK, r: '#7c2f43', t: C.rose };
-
-const BW = 136;
-const BH = 160;
-const body = typeof document === 'undefined' ? null : new Pix(BW, BH, 68, 146);
-const part = typeof document === 'undefined' ? null : new Pix(BW, BH, 68, 146);
-
-/** Draw one body part into a scratch buffer, outline it, and lay it over the rest. dy (and dx) shift it. */
-function layer(fn, dy = 0, dx = 0) {
-  part.clear();
-  part.oy = 146 + dy;
-  part.ox = 68 + dx;
-  fn(part);
-  part.oy = 146;
-  part.ox = 68;
-  part.outline(INK);
-  part.onto(body);
-}
-
-/** hand: 'fist' | 'finger' (pointing on along the forearm) | 'palm' (open, fingers up) | 'none'. */
-function arm(p, sh, el, hd, sleeve, hand = 'fist') {
-  p.cap(sh[0], sh[1], el[0], el[1], 3.4, C.skin);
-  p.cap(el[0], el[1], hd[0], hd[1], 3.4, C.skin);
-  const a = mix(el, hd, sleeve ? 0.1 : 0.55);
-  const b = mix(el, hd, sleeve ? 0.72 : 0.82);
-  p.cap(a[0], a[1], b[0], b[1], 3.4, sleeve ? C.cream : C.gold); // arm sleeve, or a gold wristband
-  if (hand === 'palm') { // an open hand held up: three fingers and a thumb, split by ink
-    const hx = Math.round(hd[0]);
-    const hy = Math.round(hd[1]);
-    p.ell(hx + 0.5, hy + 0.5, 4.5, 4.2, C.skin);
-    p.rect(hx - 3, hy - 8, 2, 5, C.skin);
-    p.rect(hx, hy - 9, 2, 6, C.skin);
-    p.rect(hx + 3, hy - 8, 2, 5, C.skin);
-    p.rect(hx - 6, hy - 3, 2, 3, C.skin);
-  } else if (hand !== 'none') {
-    p.ell(hd[0], hd[1], 4.7, 4.7, C.skin);
-  }
-  if (hand === 'finger') { // the index finger carries on the line of the forearm
-    const len = Math.hypot(hd[0] - el[0], hd[1] - el[1]) || 1;
-    const ux = (hd[0] - el[0]) / len;
-    const uy = (hd[1] - el[1]) / len;
-    p.cap(hd[0] + ux * 3, hd[1] + uy * 3, hd[0] + ux * 8.5, hd[1] + uy * 8.5, 1.3, C.skin);
-  }
-  p.rim(C.skin, C.skinShade, 0, 1, 1);
-  p.rim(C.cream, C.creamShade, 0, 1, 1);
-}
-
-/** Just the two hands, for poses where they come round in front of the head. */
-function fists(p, a, b) {
-  for (const h of [a, b]) p.ell(h[0], h[1], 4.7, 4.7, C.skin);
-  p.rim(C.skin, C.skinShade, 0, 1, 1);
-  p.rim(C.skin, C.skinShade, 1, 0, 1);
-}
-
-// hair and beard sit a step above the ink so the outline still reads around them
-const HAIR = '#432a40';
-const HAIR_HI = '#654461';
-const HAIR_LO = '#301c30';
-
-function head(p, mood, blink, shades, glint) {
-  const SK = C.skin;
-  p.ell(-27.5, -67.5, 5, 5, SK); // ears
-  p.ell(27.5, -67.5, 5, 5, SK);
-  p.ell(0, -70.5, 28, 26.5, SK);
-  p.rim(SK, C.skinShade, 1, 0, 2);
-  p.rect(-31, -69, 2, 4, C.skinShade);
-  p.rect(29, -69, 2, 4, C.skinShade);
-  const face = (x, y) => ((x + 0.5) / 25.5) ** 2 + ((y + 0.5 + 76) / 25) ** 2 <= 1;
-  for (let y = -97; y <= -44; y++) {
-    for (let x = -28; x < 28; x++) {
-      const dx = (x + 0.5) / 28;
-      const dy = (y + 0.5 + 70.5) / 26.5;
-      if (dx * dx + dy * dy > 1) continue;
-      const top = -89 + Math.round(dx * dx * 3); // the headband dips toward the ears
-      if (y < top - 1) p.set(x, y, y < -93 && x < -5 && x > -15 ? HAIR_HI : HAIR); // hair, with a sheen
-      else if (y === top - 1 || y === top + 6) p.set(x, y, INK);
-      else if (y < top + 6) p.set(x, y, x > 14 ? C.creamShade : C.cream);
-      else if (!face(x, y)) p.set(x, y, HAIR); // sideburns running down into the beard
-      else if (y === top + 7) p.set(x, y, C.skinShade); // the band's shadow on the forehead
-    }
-  }
-  // the beard: a darker underside and a soft lit edge where it meets the left cheek
-  p.rim(HAIR, HAIR_LO, 1, 0, 2);
-  p.rim(HAIR, HAIR_LO, 0, 1, 2);
-  for (let y = -70; y <= -50; y++) {
-    for (let x = -24; x < 0; x++) {
-      if (p.is(x, y, HAIR) && (p.is(x + 1, y, SK) || p.is(x, y - 1, SK))) p.set(x, y, HAIR_HI);
-    }
-  }
-  p.rect(-1, -87, 3, 3, C.gold); // a gold stud on the band
-  p.rect(-19, -62, 5, 2, '#e07a86'); // blush
-  p.rect(14, -62, 5, 2, '#e07a86');
-
-  const sad = mood === 'sad';
-  const fierce = mood === 'fierce' || mood === 'kiai'; // brawl: game face on
-  const lift = mood === 'happy' || mood === 'hype' ? -1 : 0;
-  if (sad) { // worried brows
-    p.rect(-15, -78, 4, 2, C.hair);
-    p.rect(-11, -80, 4, 2, C.hair);
-    p.rect(11, -78, 4, 2, C.hair);
-    p.rect(7, -80, 4, 2, C.hair);
-  } else if (fierce) { // knitted brows, low toward the nose
-    p.rect(-16, -81, 3, 2, C.hair);
-    p.rect(-13, -80, 3, 2, C.hair);
-    p.rect(-10, -79, 3, 2, C.hair);
-    p.rect(13, -81, 3, 2, C.hair);
-    p.rect(10, -80, 3, 2, C.hair);
-    p.rect(7, -79, 3, 2, C.hair);
-  } else {
-    p.rect(-15, -79 + lift, 8, 2, C.hair);
-    p.rect(7, -79 + lift, 8, 2, C.hair);
-  }
-
-  if (shades && !sad) {
-    for (const lx of [-16, 3]) {
-      p.rect(lx, -75, 13, 9, '#1b1030');
-      p.rect(lx, -70, 13, 4, '#6a3aa8'); // the lower half catches the neon
-      p.rect(lx + 2, -73, 4, 1, C.white);
-      p.rect(lx + 2, -72, 2, 1, C.white);
-      for (const [cx, cy] of [[0, 0], [12, 0], [0, 8], [12, 8]]) p.set(lx + cx, -75 + cy, SK);
-    }
-    p.rect(-3, -72, 6, 2, '#1b1030');
-    p.rect(-27, -72, 11, 1, '#1b1030');
-    p.rect(16, -72, 11, 1, '#1b1030');
-    if (glint) {
-      p.rect(12, -78, 5, 1, C.white);
-      p.rect(14, -80, 1, 5, C.white);
-    }
-  } else if (mood === 'happy') {
-    p.art(-15, -71, EYE_HAPPY, EYE_PAL);
-    p.art(6, -71, EYE_HAPPY, EYE_PAL);
-  } else if (sad) {
-    p.art(-14, -72, EYE_SAD, EYE_PAL);
-    p.art(7, -72, EYE_SAD, EYE_PAL, true);
-  } else if (blink) {
-    p.rect(-15, -68, 9, 2, '#2a1832');
-    p.rect(6, -68, 9, 2, '#2a1832');
-  } else {
-    const eye = mood === 'hype' ? EYE_HYPE : EYE;
-    p.art(-15, -75, eye, EYE_PAL);
-    p.art(6, -75, eye, EYE_PAL);
-    p.rect(-17, -73, 2, 1, INK); // lashes
-    p.rect(15, -73, 2, 1, INK);
-    if (fierce) { // lids down a little: focused
-      p.rect(-15, -75, 9, 2, SK);
-      p.rect(6, -75, 9, 2, SK);
-      p.rect(-16, -73, 11, 1, '#2a1832');
-      p.rect(5, -73, 11, 1, '#2a1832');
-    }
-  }
-
-  if (mood === 'happy' || mood === 'hype' || mood === 'kiai') p.art(-5, -63, MOUTH_OPEN, MOUTH_PAL);
-  else if (sad) p.art(-3, -60, MOUTH_SAD, MOUTH_PAL);
-  else if (fierce) p.art(-4, -62, MOUTH_SMIRK, MOUTH_PAL);
-  else p.art(-4, -61, MOUTH_CALM, MOUTH_PAL);
-  if (sad) p.art(21, -96, DROP, { b: '#bfe6f5', w: C.white });
-}
-
-function shorts(p) {
-  p.rect(-13, -27, 26, 9, C.purple);
-  p.rect(-13, -18, 12, 3, C.purple);
-  p.rect(1, -18, 12, 3, C.purple);
-  p.rim(C.purple, C.purpleDeep, 0, 1, 1);
-  p.rim(C.purple, C.purpleDeep, 1, 0, 2);
-  p.rect(-12, -26, 2, 10, C.gold);
-  p.rect(9, -26, 2, 10, C.gold);
-}
-
-function jersey(p, flip) {
-  p.rect(-12, -46, 24, 21, C.gold);
-  p.rect(-10, -48, 20, 2, C.gold);
-  p.rim(C.gold, C.goldDeep, 1, 0, 2);
-  p.rim(C.gold, C.goldDeep, 0, 1, 1);
-  p.rect(-12, -44, 1, 12, C.purple);
-  p.rect(11, -44, 1, 12, C.purple);
-  // the number is typed backwards when he faces left, so that the mirrored sprite still reads 23
-  [...(flip ? '32' : '23')].forEach((ch, i) => {
-    DIGITS[ch].forEach((row, r) => {
-      for (let b = 0; b < 3; b++) if (row[flip ? 2 - b : b] === '#') p.rect(-7 + i * 8 + b * 2, -42 + r * 2, 2, 2, C.purple);
-    });
-  });
-}
-
-/** The everyday poses (flow, echo, title, results). Returns how far the sprite is raised. */
-function renderBase(o) {
-  const { pose = 'idle', k = 0, mood = 'calm', blink = false, bounce = 0, push = 0, shades = false, dir = 1 } = o;
-  const flip = dir < 0;
-
-  const up = pose === 'chalk' ? clamp(Math.min(k / 0.18, (1 - k) / 0.22)) : 0;
-  const hop = pose === 'chalk' ? Math.round(Math.sin(clamp(k / 0.5) * Math.PI) * 6) : 0;
-  const bob = bounce > 0.55 ? 1 : 0; // the whole body pops up a pixel on the beat
-  const nod = bounce > 0.8 ? -1 : 0; // and the head one more
-
-  // ---- where the elbows and hands are
-  const shB = [-10, -41];
-  const shF = [10, -41];
-  let elB = [-19, -32];
-  let hdB = [-15, -23];
-  let elF = [24, -32];
-  let hdF = [46, -42];
-  if (pose === 'tap') {
-    const p = Math.sin(clamp(k) * Math.PI);
-    elF = [24 + 3 * p, -32 - 2 * p];
-    hdF = [46 + 6 * p, -42 - 5 * p];
-  } else if (pose === 'hold') {
-    elF = [31, -26];
-    hdF = [58, -27];
-  } else if (pose === 'oops') {
-    elF = [23, -29];
-    hdF = [33, -22];
-    elB = [-20, -30];
-    hdB = [-23, -21];
-  } else if (pose === 'chalk') {
-    elB = mix(elB, [-26, -56], up);
-    hdB = mix(hdB, [-37, -88], up);
-    elF = mix(elF, [26, -56], up);
-    hdF = mix(hdF, [37, -88], up);
-  } else if (pose === 'point') { // the disco point: one arm to the sky, the other thrown back
-    const p = clamp(Math.min(k / 0.15, (1 - k) / 0.3));
-    elF = mix(elF, [27, -51], p);
-    hdF = mix(hdF, [44, -75], p);
-    elB = mix(elB, [-23, -31], p);
-    hdB = mix(hdB, [-30, -21], p);
-  } else if (pose === 'dribble') {
-    elF = [28, -38 + push * 3];
-    hdF = [48, -47 + push * 9];
-  }
-  const armsBehind = pose === 'chalk';
-
-  layer((p) => arm(p, shB, elB, hdB, false, 'fist'));
-  if (armsBehind) layer((p) => arm(p, shF, elF, hdF, true, 'fist'));
-
-  layer((p) => { // legs, socks, shoes
-    p.rect(-10, -16, 6, 11, C.skin);
-    p.rect(-10, -9, 6, 4, C.cream);
-    p.art(-13, -5, SHOE, { w: C.cream, p: C.purple });
-    p.rect(4, -16, 6, 11, C.skin);
-    p.rect(4, -9, 6, 4, C.cream);
-    p.art(1, -5, SHOE, { w: C.cream, p: C.purple });
-    p.rim(C.cream, C.creamShade, 1, 0, 1);
-  });
-  layer(shorts);
-  layer((p) => jersey(p, flip));
-  layer((p) => head(p, mood, blink, shades, bounce > 0.5), nod + (pose === 'oops' ? 1 : 0));
-  layer((p) => crownShape(p, 2, -100), nod + (bounce > 0.3 ? -1 : 0));
-  if (!armsBehind) layer((p) => arm(p, shF, elF, hdF, true, pose === 'hold' ? 'palm' : pose === 'point' ? 'finger' : 'fist'));
-  return { lift: hop + bob, shadow: hop, flip };
-}
-
-// ---- brawl: the fighting rig ---------------------------------------------------------------------------
-//
-// A fight pose is a handful of numbers, so poses can be blended: sink lowers the upper body (bent knees),
-// tl and lean push the torso and the head toward the target, lift raises him off the floor, footB/footF
-// are where the feet are planted and kick is the front foot in the air. Elbows and hands are given for a
-// standing body; the crouch and the lean carry them along. All of it faces right; dir -1 mirrors it.
-
-const BRAWL_POSES = new Set(['guard', 'punch', 'cross', 'kick', 'upper', 'rise', 'pass', 'spin', 'handle', 'shoot', 'lift', 'bonk']);
-const ease = (u) => u * u * (3 - 2 * u);
-
-const GUARD = {
-  sink: 2, lean: 0, tl: 0, lift: 0, footB: -13, footF: 10, kick: null,
-  elB: [-21, -33], hdB: [-17, -47], elF: [21, -33], hdF: [20, -48], handB: 'fist', handF: 'fist',
-};
-const COIL = { ...GUARD, sink: 3, lean: -1, elF: [18, -33], hdF: [14, -45], hdB: [-15, -48] }; // wound up, just before a hit
-const RIG = {
-  punch: { sink: 3, lean: 2, tl: 1, footB: -16, footF: 13, elB: [-19, -34], hdB: [-13, -47], elF: [25, -35], hdF: [36, -28] },
-  cross: { sink: 3, lean: 3, tl: 2, footB: -17, footF: 12, elB: [11, -36], hdB: [33, -29], elF: [19, -37], hdF: [13, -48] },
-  kick: { sink: 0, lean: -2, tl: -1, lift: 1, footB: -8, footF: 6, kick: [34, -17], elB: [-24, -38], hdB: [-33, -31], elF: [20, -39], hdF: [18, -50] },
-  upper: { sink: 5, lean: 1, tl: 1, footB: -14, footF: 11, elB: [-19, -34], hdB: [-13, -47], elF: [21, -31], hdF: [31, -28] },
-  upperTop: { sink: 0, lean: 1, tl: 1, lift: 5, footB: -9, footF: 7, elB: [-22, -36], hdB: [-27, -29], elF: [27, -53], hdF: [30, -74] },
-  rise: { sink: 6, lean: 1, tl: 1, footB: -14, footF: 11, elB: [-19, -34], hdB: [-13, -47], elF: [21, -30], hdF: [31, -27] },
-  riseTop: { sink: 0, lean: 0, tl: 0, lift: 16, footB: -6, footF: 6, elB: [-24, -34], hdB: [-30, -26], elF: [24, -58], hdF: [26, -83] },
-  pass: { sink: 3, lean: 3, tl: 2, footB: -17, footF: 14, elB: [10, -38], hdB: [32, -36], handB: 'palm', elF: [24, -38], hdF: [36, -37], handF: 'palm' },
-  spin: { sink: 2, lean: 2, tl: 1, footB: 1, footF: 13, elB: [-16, -34], hdB: [-8, -44], elF: [26, -37], hdF: [40, -32] },
-  bonk: { sink: 1, lean: -3, tl: -1, footB: -15, footF: 8, elB: [-22, -34], hdB: [-30, -27], elF: [22, -32], hdF: [30, -25] },
-  handle: { sink: 3, lean: 1, tl: 1, footB: -14, footF: 11, elB: [-22, -36], hdB: [-29, -30], elF: [27, -41], hdF: [37, -50] },
-  shoot: { sink: 0, lean: 0, tl: 0, footB: -5, footF: 5, elB: [-15, -60], hdB: [-7, -80], elF: [24, -62], hdF: [28, -86], handF: 'palm' },
-  lift: { sink: 0, footB: -10, footF: 7, elB: [-32, -62], hdB: [-18, -98], elF: [32, -62], hdF: [18, -98], handB: 'none', handF: 'none' },
-};
-for (const key in RIG) RIG[key] = { ...GUARD, ...RIG[key] };
-
-function mixRig(a, b, u) {
-  const r = {};
-  for (const key in a) {
-    const p = a[key];
-    const q = b[key];
-    if (Array.isArray(p) && Array.isArray(q)) r[key] = mix(p, q, u);
-    else if (typeof p === 'number') r[key] = lerp(p, q, u);
-    else r[key] = u < 0.5 ? p : q;
-  }
-  if (b.kick && !a.kick) r.kick = u > 0.3 ? mix([a.footF + 4, -8], b.kick, clamp((u - 0.3) / 0.7)) : null;
-  return r;
-}
-
-/** How far into a strike he is: thrown at once (k = 0 is the hit), held, then eased back to guard. */
-export const strikeReach = (k) => (k < 0.3 ? 1 : 1 - ease(clamp((k - 0.3) / 0.7)));
-
-function rigFor(pose, k, o) {
-  const guard = mixRig(GUARD, COIL, clamp(o.load ?? 0));
-  if (pose === 'guard') return guard;
-  if (pose === 'handle') { // dribbling whatever he caught: the hand rides the top of the bounce
-    const push = clamp(o.push ?? 0);
-    return { ...RIG.handle, elF: [27, -41 + 6 * push], hdF: [37, -50 + 13 * push] };
-  }
-  if (pose === 'lift') return RIG.lift;
-  if (pose === 'shoot') { // a jump shot: arms go up, he leaves the floor, follows through, lands
-    const r = { ...RIG.shoot, lift: Math.round(Math.sin(Math.PI * clamp(k / 0.75)) * 10) };
-    return mixRig(mixRig(guard, r, ease(clamp(k / 0.18))), guard, k > 0.75 ? ease((k - 0.75) / 0.25) : 0);
-  }
-  let hit = RIG[pose] ?? RIG.punch;
-  if (pose === 'upper' || pose === 'rise') hit = mixRig(hit, RIG[`${pose}Top`], ease(clamp(k / 0.28)));
-  return mixRig(guard, hit, strikeReach(k));
-}
-
-function stanceLegs(p, R, sink, tl) {
-  const hy = -17 + sink;
-  const leg = (hx, fx) => {
-    p.cap(hx, hy, fx, -7, 3, C.skin);
-    const s = mix([hx, hy], [fx, -7], 0.55);
-    p.cap(s[0], s[1], fx, -7, 3, C.cream);
-    p.art(Math.round(fx) - 6, -5, SHOE, { w: C.cream, p: C.purple });
-  };
-  leg(-6 + tl, R.footB);
-  if (R.kick) { // the kicking leg, with its sock and shoe
-    const f = R.kick;
-    const hx = 6 + tl;
-    const sock = mix([hx, hy], f, 0.62);
-    p.cap(hx, hy, f[0], f[1], 3.2, C.skin);
-    p.cap(sock[0], sock[1], f[0], f[1], 3.2, C.cream);
-    p.ell(f[0] + 3, f[1], 6.5, 3.6, C.cream);
-    p.rect(Math.round(f[0]) - 3, Math.round(f[1]) + 2, 12, 1, C.purple);
-  } else {
-    leg(6 + tl, R.footF);
-  }
-  p.rim(C.cream, C.creamShade, 1, 0, 1);
-}
-
-/** The fight poses. o.load (0..1) winds up the guard; o.push (0..1) is the dribbling hand. */
-function renderBrawl(o) {
-  const { pose = 'guard', k = 0, mood = 'fierce', blink = false, bounce = 0, shades = false, dir = 1 } = o;
-  const flip = dir < 0;
-  const R = rigFor(pose, clamp(k), o);
-  const sink = Math.round(R.sink);
-  const lean = Math.round(R.lean);
-  const tl = Math.round(R.tl);
-  const nod = bounce > 0.8 ? -1 : 0;
-  const at = (pt) => [pt[0] + tl, pt[1] + sink];
-  const shB = [-10 + tl, -41 + sink];
-  const shF = [10 + tl, -41 + sink];
-  const behind = pose === 'lift';
-
-  layer((p) => arm(p, shB, at(R.elB), at(R.hdB), false, R.handB));
-  if (behind) layer((p) => arm(p, shF, at(R.elF), at(R.hdF), true, 'none'));
-  layer((p) => stanceLegs(p, R, sink, tl));
-  layer(shorts, sink, tl);
-  layer((p) => jersey(p, flip), sink, tl);
-  layer((p) => head(p, mood, blink, shades, bounce > 0.5), sink + nod, lean);
-  if (behind) layer((p) => fists(p, at(R.hdB), at(R.hdF)));
-  layer((p) => crownShape(p, 2, -100), sink + nod + (bounce > 0.3 ? -1 : 0), lean);
-  if (!behind) layer((p) => arm(p, shF, at(R.elF), at(R.hdF), true, R.handF));
-  const lift = Math.round(R.lift);
-  return { lift, shadow: Math.min(8, lift >> 1), flip };
-}
-
-let ghostCv = null;
-
-/**
- * Chibi LeBron, feet at (x, y).
- * o.pose: 'idle' | 'tap' | 'hold' | 'chalk' | 'oops' | 'point' | 'dribble', or a fight pose:
- *   'guard' | 'punch' | 'cross' | 'kick' | 'upper' | 'rise' | 'pass' | 'spin' | 'handle' | 'shoot' | 'lift' | 'bonk',
- *   with o.k its 0..1 progress; o.mood: 'calm' | 'happy' | 'sad' | 'hype' | 'fierce' | 'kiai';
- * o.push: 0..1, how far the dribbling hand is pushed down; o.shades: sunglasses; o.dir: -1 faces left;
- * o.load: 0..1, how wound up the guard is.
- */
-export function drawBron(c, x, y, o = {}) {
-  drawBronFx(c, x, y, o, null);
-}
-
-/**
- * drawBron with after-images: ghosts = [{ dx, dy, color, alpha }], flat silhouettes of this same frame
- * stamped (dx, dy) pixels away, behind him.
- */
-export function drawBronFx(c, x, y, o = {}, ghosts = null) {
-  x = Math.round(x);
-  y = Math.round(y);
-  body.clear();
-  const { lift, shadow, flip } = BRAWL_POSES.has(o.pose) ? renderBrawl(o) : renderBase(o);
-
-  c.fillStyle = 'rgba(30,14,48,.35)';
-  c.fillRect(x - 23 + shadow, y, 46 - shadow * 2, 2);
-  c.fillRect(x - 18 + shadow, y + 2, 36 - shadow * 2, 1);
-  const s = { cv: body.canvas(), ox: 68, oy: 146 };
-  if (ghosts?.length) {
-    if (!ghostCv) {
-      ghostCv = document.createElement('canvas');
-      ghostCv.width = BW;
-      ghostCv.height = BH;
-    }
-    const gx = ghostCv.getContext('2d');
-    const a0 = c.globalAlpha;
-    for (const gh of ghosts) {
-      if (gh.alpha <= 0) continue;
-      gx.globalCompositeOperation = 'copy';
-      gx.drawImage(s.cv, 0, 0);
-      gx.globalCompositeOperation = 'source-in';
-      gx.fillStyle = gh.color;
-      gx.fillRect(0, 0, BW, BH);
-      gx.globalCompositeOperation = 'source-over';
-      c.globalAlpha = a0 * gh.alpha;
-      blit(c, { cv: ghostCv, ox: 68, oy: 146 }, x + Math.round(gh.dx ?? 0), y - lift + Math.round(gh.dy ?? 0), flip);
-    }
-    c.globalAlpha = a0;
-  }
-  blit(c, s, x, y - lift, flip);
 }
